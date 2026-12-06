@@ -1,0 +1,38 @@
+{
+  "$schema": "../../node_modules/nx/schemas/project-schema.json",
+  "name": "runs",
+  "sourceRoot": "apps/runs/src",
+  "projectType": "application",
+  "implicitDependencies": ["bootstrap", "shared"],
+  "targets": {
+    "build": {
+      "executor": "nx:run-commands",
+      "cache": true,
+      "inputs": [
+        "default",
+        "^default",
+        "buildConfig",
+        "{workspaceRoot}/tools/runs/**/*",
+        "{workspaceRoot}/tools/provision-service-database.ts"
+      ],
+      "outputs": ["{workspaceRoot}/dist/apps/runs"],
+      "options": { "command": "tsc --project apps/runs/tsconfig.app.json" }
+    },
+    "provision-database": {
+      "executor": "nx:run-commands",
+      "dependsOn": ["build", "visual-cloud-backend:db-up"],
+      "options": { "command": "node --env-file=envs/.env.db dist/apps/runs/tools/runs/provision-database.js" }
+    },
+    "migrate": {
+      "executor": "nx:run-commands",
+      "dependsOn": ["provision-database"],
+      "options": { "command": "node --env-file=envs/.env.runs dist/apps/runs/tools/runs/migrate.js" }
+    },
+    "serve": {
+      "executor": "nx:run-commands",
+      "dependsOn": ["migrate"],
+      "continuous": true,
+      "options": { "command": "node --env-file=envs/.env.runs dist/apps/runs/apps/runs/src/main.js" }
+    }
+  }
+}

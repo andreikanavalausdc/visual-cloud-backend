@@ -13,7 +13,8 @@ import {
 } from '@nestjs/common';
 import { ApiExcludeController } from '@nestjs/swagger';
 
-import { parseUploadDTO, uploadFileDTO, uploadIdDTO, uploadOwnerDTO } from '../contracts/upload.dto';
+import { parseUploadDTO, registerOutputDTO, uploadFileDTO, uploadIdDTO, uploadOwnerDTO } from '../contracts/upload.dto';
+import { mapUploadToRTO, type UploadRTO } from '../contracts/upload.rto';
 import { UploadsService } from '../services/uploads.service';
 import { InternalUploadsGuard } from './upload-access.guard';
 import { UploadFileInterceptor } from './upload-file.interceptor';
@@ -35,17 +36,36 @@ export class InternalUploadsController {
   ): Promise<{ upload_id: string }> {
     const attemptId = parseUploadDTO(uploadIdDTO, rawId);
     const file = parseUploadDTO(uploadFileDTO, value);
-    const dto = parseUploadDTO(uploadOwnerDTO, body);
+    const dto = parseUploadDTO(registerOutputDTO, body);
     const upload = await this.uploads
       .register({
         kind: 'output',
         ownerId: dto.owner_id,
         attemptId,
+        delimiter: dto.delimiter,
         originalName: file.originalname,
         content: file.buffer,
       })
       .catch(toUploadHttpError);
     return { upload_id: upload.id };
+  }
+
+  @Get('attempts/:attemptId/output')
+  @Header('Cache-Control', 'no-store')
+  async getAttemptOutput(@Param('attemptId') rawId: string, @Query() query: unknown): Promise<UploadRTO> {
+    const attemptId = parseUploadDTO(uploadIdDTO, rawId);
+    const dto = parseUploadDTO(uploadOwnerDTO, query);
+    const upload = await this.uploads.getAttemptOutput({ ownerId: dto.owner_id, attemptId }).catch(toUploadHttpError);
+    return mapUploadToRTO(upload);
+  }
+
+  @Get('uploads/:id/run-input')
+  @Header('Cache-Control', 'no-store')
+  async getRunInput(@Param('id') rawId: string, @Query() query: unknown): Promise<UploadRTO> {
+    const id = parseUploadDTO(uploadIdDTO, rawId);
+    const dto = parseUploadDTO(uploadOwnerDTO, query);
+    const upload = await this.uploads.getRunInput({ ownerId: dto.owner_id, id }).catch(toUploadHttpError);
+    return mapUploadToRTO(upload);
   }
 
   @Get('uploads/:id')

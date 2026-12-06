@@ -13,5 +13,5 @@ function service(name) {
 }
 
 module.exports = {
-  apps: [service('users'), service('auth'), service('workflows'), service('uploads')],
+  apps: [service('users'), service('auth'), service('workflows'), service('uploads'), service('runs')],
 };

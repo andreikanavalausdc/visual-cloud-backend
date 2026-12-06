@@ -9,7 +9,7 @@ import { maxUploadBytes } from '../contracts/upload.types';
 @Injectable()
 export class UploadFileInterceptor extends FileInterceptor('file', {
   defParamCharset: 'utf8',
-  limits: { fileSize: maxUploadBytes + 1, files: 1, fields: 1, parts: 3, fieldSize: 64 },
+  limits: { fileSize: maxUploadBytes + 1, files: 1, fields: 2, parts: 4, fieldSize: 64 },
 }) {
   override async intercept(context: ExecutionContext, next: CallHandler): Promise<Observable<unknown>> {
     try {

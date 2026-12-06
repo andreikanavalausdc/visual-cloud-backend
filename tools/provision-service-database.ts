@@ -9,7 +9,7 @@ const identifier = z.string().regex(/^[a-z][a-z0-9_]{0,62}$/);
 const serviceDatabase = z.object({ name: identifier, role: identifier, password: z.string().min(1) });
 const statement = z.tuple([z.object({ sql: z.string() })]);
 
-export async function provisionServiceDatabase(service: 'WORKFLOWS' | 'UPLOADS'): Promise<void> {
+export async function provisionServiceDatabase(service: 'WORKFLOWS' | 'UPLOADS' | 'RUNS'): Promise<void> {
   const config = databaseEnvironment.parse(process.env);
   const { name, role, password } = serviceDatabase.parse({
     name: process.env[service + '_DB_DATABASE'],

@@ -4,7 +4,7 @@
   "targets": {
     "build": {
       "executor": "nx:noop",
-      "dependsOn": ["auth:build", "users:build", "workflows:build", "uploads:build"]
+      "dependsOn": ["auth:build", "users:build", "workflows:build", "uploads:build", "runs:build"]
     },
     "db-up": {
       "executor": "nx:run-commands",
@@ -12,11 +12,19 @@
     },
     "prepare-runtime": {
       "executor": "nx:noop",
-      "dependsOn": ["auth:migrate", "users:build", "workflows:migrate", "uploads:migrate"]
+      "dependsOn": ["auth:migrate", "users:build", "workflows:migrate", "uploads:migrate", "runs:migrate"]
     },
     "typecheck": {
       "executor": "nx:run-commands",
       "options": { "command": "tsc --noEmit" }
+    },
+    "test-runs-local": {
+      "executor": "nx:run-commands",
+      "dependsOn": ["db-up"],
+      "options": {
+        "commands": ["tsc --project tsconfig.test.json", "node --env-file=envs/.env.db dist/tests/test/runs.test.mjs"],
+        "parallel": false
+      }
     },
     "lint": {
       "executor": "nx:run-commands",

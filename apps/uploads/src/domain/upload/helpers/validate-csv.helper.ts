@@ -2,7 +2,7 @@ import { CsvError, parse } from 'csv-parse/sync';
 
 import { UploadError } from '../exceptions/upload.error';
 
-export function validateCsv(content: Buffer): void {
+export function validateCsv(content: Buffer, delimiter: ',' | ';' = ','): void {
   let text: string;
   try {
     text = new TextDecoder('utf-8', { fatal: true }).decode(content);
@@ -17,6 +17,7 @@ export function validateCsv(content: Buffer): void {
   try {
     // Match the executor's dialect and validate without retaining every record.
     parse(text, {
+      delimiter,
       record_delimiter: ['\r\n', '\n'],
       skip_empty_lines: true,
       on_record: (record: unknown) => {

@@ -38,7 +38,7 @@ export class UploadsService {
     if (existing) {
       return this.resolveRetry(existing, input, sha256);
     }
-    validateCsv(input.content);
+    validateCsv(input.content, input.kind === 'output' ? input.delimiter : ',');
 
     const storageKey = randomUUID();
     await this.storage.write(storageKey, input.content).catch(storageUnavailable);
@@ -73,6 +73,22 @@ export class UploadsService {
 
   async getByRequest(params: UploadRequestParams): Promise<Upload> {
     return (await this.requireAvailable(await this.repository.findByRequest(params))).upload;
+  }
+
+  async getRunInput(params: OwnerUploadParams): Promise<Upload> {
+    const upload = await this.repository.findById(params);
+    if (upload?.sourceAttemptId) {
+      throw new UploadError('RESOURCE_UNAVAILABLE');
+    }
+    return (await this.requireAvailable(upload)).upload;
+  }
+
+  async getAttemptOutput(params: { ownerId: string; attemptId: string }): Promise<Upload> {
+    const upload = await this.repository.findAttemptOutput({ sourceAttemptId: params.attemptId });
+    if (upload?.ownerId !== params.ownerId) {
+      throw new UploadError('RESOURCE_UNAVAILABLE');
+    }
+    return (await this.requireAvailable(upload)).upload;
   }
 
   async read(params: OwnerUploadParams): Promise<Buffer> {

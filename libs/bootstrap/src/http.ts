@@ -6,7 +6,7 @@ import type { ArgumentsHost, DynamicModule, ExceptionFilter } from '@nestjs/comm
 import { Catch, HttpException } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import type { NestExpressApplication } from '@nestjs/platform-express';
-import type { Response } from 'express';
+import type { Request, Response } from 'express';
 import { json } from 'express';
 import { ZodError } from 'zod';
 
@@ -105,6 +105,28 @@ export async function createHttpApp(
   app.use(json({ limit: bodyLimit }));
   app.useGlobalFilters(new SafeHttpErrors());
   return app;
+}
+
+export function allowsBrowserWriteOrigin(request: Request, appOrigin: string): boolean {
+  const origin = request.get('origin');
+  if (origin === appOrigin) {
+    return true;
+  }
+
+  const localOrigin = new URL(appOrigin);
+  const { localAddress, localPort } = request.socket;
+  if (
+    process.env.NODE_ENV === 'production' ||
+    localOrigin.protocol !== 'http:' ||
+    (localOrigin.hostname !== '127.0.0.1' && localOrigin.hostname !== 'localhost') ||
+    localAddress !== '127.0.0.1' ||
+    localPort === undefined
+  ) {
+    return false;
+  }
+
+  localOrigin.port = String(localPort);
+  return origin === localOrigin.origin;
 }
 
 export async function listenOnLoopback(app: NestExpressApplication, port: number): Promise<void> {

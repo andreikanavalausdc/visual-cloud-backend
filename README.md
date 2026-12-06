@@ -1,7 +1,8 @@
 # Visual Cloud Backend
 
 NestJS backend for Visual Cloud Platform in an Nx workspace. Users verifies credentials, Auth manages browser sessions,
-Workflows validates and publishes immutable versions of sequential CSV graphs, and Uploads registers verified CSV files.
+Workflows publishes immutable versions of sequential CSV graphs, Uploads registers verified CSV files, and Runs
+tracks local executions.
 
 ## Workspace
 
@@ -11,6 +12,7 @@ Workflows validates and publishes immutable versions of sequential CSV graphs, a
 | [`apps/auth`](apps/auth/src/app.module.ts)                   | Auth application. Login, session lookup, logout, and the client for Users.              |
 | [`apps/workflows`](apps/workflows/src/app.module.ts)         | CSV operation catalog, graph validation, and versioned workflow storage.                |
 | [`apps/uploads`](apps/uploads/src/app.module.ts)             | CSV upload metadata, private file storage, and attempt output registration.             |
+| [`apps/runs`](apps/runs/src/app.module.ts)                   | Run snapshots, durable attempt delivery, and local execution status.                    |
 | [`libs/bootstrap`](libs/bootstrap/src/http.ts)               | Shared NestJS HTTP bootstrap, request handling, and error responses.                    |
 | [`libs/shared`](libs/shared/src/contracts/users.contract.ts) | Shared configuration, database shutdown, and the Users transport contract.              |
 | `tools/`                                                     | Database migrations and local provisioning commands.                                    |
@@ -20,7 +22,7 @@ Each application has its own `main.ts`, `app.module.ts`, and `configs/`. Feature
 `apps/<service>/src/domain/<feature>/`, with controllers, services, repositories, and entities grouped by role.
 Application-specific integrations live under `modules/`.
 
-## Run Users, Auth, Workflows, and Uploads
+## Start the backend services
 
 Use Node.js 24 or later and Docker with the Compose plugin. Run the commands from the repository root.
 
@@ -31,11 +33,12 @@ Use Node.js 24 or later and Docker with the Compose plugin. Run the commands fro
 | `envs/.env.auth`      | [Auth](envs/examples/.env.example.auth)              | Auth and its migrations                                    |
 | `envs/.env.workflows` | [Workflows](envs/examples/.env.example.workflows)    | Workflows and its migrations                               |
 | `envs/.env.uploads`   | [Uploads](envs/examples/.env.example.uploads)        | Uploads and its migrations                                 |
+| `envs/.env.runs`      | [Runs](envs/examples/.env.example.runs)              | Runs and its migrations                                    |
 | `envs/.env.provision` | [Test account](envs/examples/.env.example.provision) | Optional account details for `npm run provision:user`      |
 
 Copy the examples to the local file paths shown above and replace their placeholders. The services read
 `DB_HOST`, `DB_PORT`, `DB_USERNAME`, `DB_PASSWORD`, and `DB_DATABASE`. Match their database names and credentials to
-the corresponding `USERS_DB_*`, `AUTH_DB_*`, `WORKFLOWS_DB_*`, and `UPLOADS_DB_*` values in `envs/.env.db`. Use the same
+the corresponding `USERS_DB_*`, `AUTH_DB_*`, `WORKFLOWS_DB_*`, `UPLOADS_DB_*`, and `RUNS_DB_*` values in `envs/.env.db`. Use the same
 `USERS_INTERNAL_TOKEN` in Users and Auth.
 Generate it with `node -p "require('node:crypto').randomBytes(32).toString('base64url')"`.
 
@@ -44,11 +47,12 @@ when script execution policy blocks `npm`.
 
 Compose starts one PostgreSQL 17 container on `127.0.0.1:5434`, with separate databases and roles for each application.
 The first startup creates `app.users`. The Users role can read that table. The Auth role owns its own database and
-runs the session migration. The Workflows and Uploads migration commands provision their databases and roles from
-`envs/.env.db` before applying migrations. For an existing volume, add the `WORKFLOWS_DB_*` and `UPLOADS_DB_*` settings
-to your current `envs/.env.db`. Set `APP_ORIGIN` to the same browser origin in Auth, Workflows, and Uploads. Set
-`AUTH_ORIGIN` in Workflows and Uploads to the reachable Auth service origin. Set `UPLOADS_STORAGE_DIR` to a private,
-absolute directory and generate a separate `UPLOADS_INTERNAL_TOKEN` using the command above.
+runs the session migration. Workflows, Uploads, and Runs provision their databases and roles from `envs/.env.db`
+before applying migrations. For an existing volume, add any missing `WORKFLOWS_DB_*`, `UPLOADS_DB_*`, and `RUNS_DB_*`
+settings to your current `envs/.env.db`. Set the same browser `APP_ORIGIN` in Auth, Workflows, Uploads, and Runs. Set
+`AUTH_ORIGIN` to the reachable Auth service origin. Set `UPLOADS_STORAGE_DIR` to a private absolute directory. Use the
+token command above to generate `UPLOADS_INTERNAL_TOKEN` for Uploads, Runs, and the local executor. Generate a separate
+`LOCAL_EXECUTOR_TOKEN` for Runs and the local executor.
 `npm run docker:down` stops the container and preserves the named volume.
 
 ### Foreground with Nx
@@ -57,8 +61,9 @@ absolute directory and generate a separate `UPLOADS_INTERNAL_TOKEN` using the co
 npm run serve:all
 ```
 
-Nx starts PostgreSQL, builds the four apps, applies the Auth, Workflows, and Uploads migrations, and streams their logs.
-Press Ctrl+C to stop the services. For a single app, use `npm run start:users`, `npm run start:auth`, `npm run start:workflows`, or `npm run start:uploads`.
+Nx starts PostgreSQL, builds the five apps, applies the migrations, and streams their logs. Press Ctrl+C to stop the
+services. Start a single app with `npm run start:users`, `npm run start:auth`, `npm run start:workflows`,
+`npm run start:uploads`, or `npm run start:runs`.
 
 ### Background with PM2
 
@@ -70,21 +75,21 @@ npm run stop:all
 ```
 
 The start command prepares PostgreSQL and the builds through Nx, then starts `visual-cloud-users`, `visual-cloud-auth`,
-`visual-cloud-workflows`, and `visual-cloud-uploads` from the ecosystem file. The stop command targets those processes. [PM2 configuration](ecosystem.config.js).
+`visual-cloud-workflows`, `visual-cloud-uploads`, and `visual-cloud-runs`. The stop command targets those processes. [PM2 configuration](ecosystem.config.js).
 Choose one launch mode at a time because they use the same ports.
 
 Users listens on `127.0.0.1:3001` and Auth on `127.0.0.1:3000` by default. Auth calls Users over loopback HTTP using
 the shared internal token. Workflows listens on `127.0.0.1:3002` and verifies the session through Auth. For local browser
-requests, use the same hostname for Auth, Workflows, and Uploads, such as `127.0.0.1`, and send credentials to all three.
-Uploads listens on `127.0.0.1:3003` and also verifies sessions through Auth. Route the browser APIs through the same
-public origin when deploying behind a reverse proxy.
+requests, use the same hostname and send credentials. Uploads listens on `127.0.0.1:3003` and Runs on
+`127.0.0.1:3004`. Both verify sessions through Auth. Route the browser APIs through the same public origin when
+deploying behind a reverse proxy.
 
 ### Verify the setup
 
-1. Run `npm ci`, `npm exec -- nx show projects`, and `npm run build`. Look for the `users`, `auth`, `workflows`, and `uploads` projects.
+1. Run `npm ci`, `npm exec -- nx show projects`, and `npm run build`. Look for `users`, `auth`, `workflows`, `uploads`, and `runs`.
 2. Run `npm run serve:all`. In another terminal, run
    `curl.exe -i http://127.0.0.1:3000/api/v1/auth/session` on Windows. Expect `401 AUTH_REQUIRED` for an anonymous request.
-3. Stop the foreground launch with Ctrl+C. Run `npm run start:all` and check that all four `visual-cloud-*` processes are
+3. Stop the foreground launch with Ctrl+C. Run `npm run start:all` and check that all five `visual-cloud-*` processes are
    online in `npm exec -- pm2 status`. Repeat the session request and expect the same response.
 4. Run `npm test -- --outputStyle=stream` to check a successful login, invalid credentials, session persistence across restart, and rejection
    of the old cookie after logout. To repeat the flow manually, fill in `envs/.env.provision` and run
@@ -102,6 +107,7 @@ Start the services with `npm run serve:all` (Nx) or `npm run start:all` (PM2).
 | Users     | <http://127.0.0.1:3001/swagger> | <http://127.0.0.1:3001/swagger/json> |
 | Workflows | <http://127.0.0.1:3002/swagger> | <http://127.0.0.1:3002/swagger/json> |
 | Uploads   | <http://127.0.0.1:3003/swagger> | <http://127.0.0.1:3003/swagger/json> |
+| Runs      | <http://127.0.0.1:3004/swagger> | <http://127.0.0.1:3004/swagger/json> |
 
 In Auth Swagger, use **Try it out** to call `POST /api/v1/auth/login` with a provisioned account, then call
 `GET /api/v1/auth/session`, `POST /api/v1/auth/logout`, and `GET /api/v1/auth/session` again. Expect
@@ -192,3 +198,28 @@ concurrent saves, request recovery, and owner isolation.
 
 Uploads tests cover complete and interrupted multipart transfers, the inclusive size limit, retries across restart,
 owner isolation, and verified output registration.
+
+## Runs API
+
+Build and start the loopback adapter in the sibling `visual-cloud-executors` repository with
+`npm run build` and `npm run start:local`. Set the Runs service origins to Workflows, Uploads, and the adapter.
+Runs can accept requests while the adapter is unavailable. It retries pending deliveries when the adapter returns.
+If the adapter permanently rejects a job, the run snapshot shows a terminal failure with a safe error code and message.
+Workflows accepts a JSON request up to 256 KiB. The local adapter allows 257 KiB for one block and its dispatch envelope.
+
+| Route                                                           | Expected behavior                                                                                                                                                                                                                                                  |
+| --------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `POST /api/v1/runs`                                             | Accepts `{workflow_version_id, input_upload_id, priority, request_key}` with the session cookie and matching `Origin`. Returns `201` for a new run, `200` with the same run ID for a matching replay, or `409 REQUEST_KEY_CONFLICT` for changed input or priority. |
+| `GET /api/v1/workflow-versions/:id/runs/by-request/:requestKey` | Restores an accepted run by request key within the session owner's workflow version.                                                                                                                                                                               |
+| `GET /api/v1/runs/:id`                                          | Returns a consistent snapshot with its revision, the saved graph, block statuses, and registered file references.                                                                                                                                                  |
+
+The local adapter executes one CSV block at a time for each run. Runs saves the requested priority and accepts the
+optional placeholder `"forecast_id": "local"`. Runtime, policy, and cost are determined by the later selection step.
+The snapshot includes output metadata. Uploads serves the file bytes to the executor through its private API.
+
+The local example shares Auth's browser origin at port 3000. In development, sign in through Auth on the configured
+hostname, then use **Try it out** from the Runs Swagger UI on the same hostname at port 3004. In production, the
+configured `APP_ORIGIN` is required. Origin failures return `403 ORIGIN_FORBIDDEN`.
+
+With the executor built in the sibling checkout, run `npm run test:runs:local` for the PostgreSQL and HTTP integration
+test. Set `BE06_EXECUTOR_DIST` to the executor's `dist` directory if the checkout is elsewhere.

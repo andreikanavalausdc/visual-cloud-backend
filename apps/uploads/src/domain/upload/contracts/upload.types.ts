@@ -17,4 +17,4 @@ interface RegisterUploadFile {
 }
 
 export type RegisterUploadInput = RegisterUploadFile &
-  ({ kind: 'input'; uploadRequestKey: string } | { kind: 'output'; attemptId: string });
+  ({ kind: 'input'; uploadRequestKey: string } | { kind: 'output'; attemptId: string; delimiter: ',' | ';' });
