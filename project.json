@@ -4,7 +4,7 @@
   "targets": {
     "build": {
       "executor": "nx:noop",
-      "dependsOn": ["auth:build", "users:build", "workflows:build"]
+      "dependsOn": ["auth:build", "users:build", "workflows:build", "uploads:build"]
     },
     "db-up": {
       "executor": "nx:run-commands",
@@ -12,7 +12,7 @@
     },
     "prepare-runtime": {
       "executor": "nx:noop",
-      "dependsOn": ["auth:migrate", "users:build", "workflows:migrate"]
+      "dependsOn": ["auth:migrate", "users:build", "workflows:migrate", "uploads:migrate"]
     },
     "typecheck": {
       "executor": "nx:run-commands",
@@ -26,7 +26,11 @@
       "executor": "nx:run-commands",
       "dependsOn": ["db-up"],
       "options": {
-        "commands": ["tsc --project tsconfig.test.json", "node --env-file=envs/.env.db dist/tests/test/auth.test.mjs"],
+        "commands": [
+          "tsc --project tsconfig.test.json",
+          "node --env-file=envs/.env.db dist/tests/test/auth.test.mjs",
+          "node --env-file=envs/.env.db dist/tests/test/uploads.test.mjs"
+        ],
         "parallel": false
       }
     }

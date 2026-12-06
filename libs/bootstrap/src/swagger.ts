@@ -22,11 +22,18 @@ export function setupSwagger(
   });
 }
 
-export function ApiHttpError(code: RequestError['code']): MethodDecorator & ClassDecorator {
+export function ApiHttpError(
+  code: RequestError['code'],
+  ...otherCodes: RequestError['code'][]
+): MethodDecorator & ClassDecorator {
   const { status, message } = publicErrors[code];
+  const responses = otherCodes.map((otherCode) => publicErrors[otherCode]);
+  if (responses.some((response) => response.status !== status)) {
+    throw new Error('ApiHttpError codes must share a status');
+  }
   return ApiResponse({
     status,
-    description: message,
+    description: [message, ...responses.map((response) => response.message)].join(' / '),
     schema: {
       type: 'object',
       required: ['error'],
@@ -35,7 +42,7 @@ export function ApiHttpError(code: RequestError['code']): MethodDecorator & Clas
           type: 'object',
           required: ['code', 'message', 'field_errors', 'retryable', 'correlation_id'],
           properties: {
-            code: { type: 'string', enum: [code] },
+            code: { type: 'string', enum: [code, ...otherCodes] },
             message: { type: 'string', example: message },
             field_errors: { type: 'array', items: {}, maxItems: 0 },
             retryable: { type: 'boolean', example: code === 'SERVICE_UNAVAILABLE' },

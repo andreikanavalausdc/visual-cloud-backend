@@ -8,7 +8,13 @@
     "build": {
       "executor": "nx:run-commands",
       "cache": true,
-      "inputs": ["default", "^default", "buildConfig", "{workspaceRoot}/tools/workflows/**/*"],
+      "inputs": [
+        "default",
+        "^default",
+        "buildConfig",
+        "{workspaceRoot}/tools/workflows/**/*",
+        "{workspaceRoot}/tools/provision-service-database.ts"
+      ],
       "outputs": ["{workspaceRoot}/dist/apps/workflows"],
       "options": { "command": "tsc --project apps/workflows/tsconfig.app.json" }
     },

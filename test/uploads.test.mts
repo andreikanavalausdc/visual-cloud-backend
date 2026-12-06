@@ -1,0 +1,385 @@
+import 'reflect-metadata';
+
+import assert from 'node:assert/strict';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { createServer, request } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+
+import { DataSource } from 'typeorm';
+import { z } from 'zod';
+
+import uploadsApp from '../apps/uploads/src/app.module.js';
+import uploadsDatabase from '../apps/uploads/src/configs/uploads-data-source.js';
+import uploadTypes from '../apps/uploads/src/domain/upload/contracts/upload.types.js';
+import uploadsEntity from '../apps/uploads/src/domain/upload/entities/upload.schema.js';
+import databaseConfig from '../libs/shared/src/configs/database.config.js';
+
+const uploadResponse = z.object({
+  id: z.uuid(),
+  original_name: z.string(),
+  media_kind: z.literal('CSV'),
+  size_bytes: z.number(),
+  decoded_pixels: z.null(),
+  state: z.literal('COMPLETE'),
+  created_at: z.iso.datetime(),
+  expires_at: z.null(),
+  availability: z.object({ can_download: z.literal(false), reason: z.literal('DOWNLOAD_NOT_AVAILABLE') }),
+  validation: z.object({ state: z.literal('PASSED'), safe_message: z.null() }),
+});
+const outputReference = z.strictObject({ upload_id: z.uuid() });
+
+async function readUpload(response: Response, status: number): Promise<z.infer<typeof uploadResponse>> {
+  assert.equal(response.status, status);
+  const payload: unknown = await response.json();
+  assert.ok(payload && typeof payload === 'object' && !('storage_key' in payload) && !('sha256' in payload));
+  return uploadResponse.parse(payload);
+}
+
+async function assertError(response: Response, status: number, code: string): Promise<void> {
+  assert.equal(response.status, status);
+  const payload: unknown = await response.json();
+  assert.equal(z.object({ error: z.object({ code: z.string() }) }).parse(payload).error.code, code);
+}
+
+function address(server: { address(): unknown }): string {
+  const value = z.object({ port: z.number() }).parse(server.address());
+  return 'http://127.0.0.1:' + value.port;
+}
+
+await test('BE-05 Uploads over HTTP, PostgreSQL and a private file directory', async (t) => {
+  const base = databaseConfig.databaseEnvironment.parse(process.env);
+  const dbName = 'be05_uploads_' + randomBytes(6).toString('hex');
+  const admin = await new DataSource({ type: 'postgres', ...databaseConfig.databaseOptions(base) }).initialize();
+  await admin.query('CREATE DATABASE ' + dbName);
+  const storageDir = await mkdtemp(join(tmpdir(), 'be05-uploads-'));
+  const ownerId = randomUUID();
+  const otherId = randomUUID();
+  const token = randomBytes(32).toString('base64url');
+  const ownerCookie = 'vcp_session=' + randomBytes(32).toString('base64url');
+  const otherCookie = 'vcp_session=' + randomBytes(32).toString('base64url');
+  const authServer = createServer((request, response) => {
+    const cookie = request.headers.cookie;
+    if (request.url === '/api/v1/auth/session' && (cookie === ownerCookie || cookie === otherCookie)) {
+      response.setHeader('content-type', 'application/json');
+      response.end(JSON.stringify({ user: { id: cookie === ownerCookie ? ownerId : otherId } }));
+    } else {
+      response.writeHead(401).end();
+    }
+  });
+  const settings = { ...base, DB_DATABASE: dbName };
+  const db = uploadsDatabase.uploadsDataSource(settings);
+  const apps = new Set<{ close(): Promise<void> }>();
+  t.after(async () => {
+    try {
+      await Promise.all([...apps].map((app) => app.close()));
+      if (db.isInitialized) {
+        await db.destroy();
+      }
+      await admin.query('DROP DATABASE ' + dbName);
+    } finally {
+      authServer.close();
+      await Promise.all([admin.destroy(), rm(storageDir, { recursive: true, force: true })]);
+    }
+  });
+  await new Promise<void>((ready, reject) => {
+    authServer.once('error', reject).listen(0, '127.0.0.1', ready);
+  });
+
+  await db.initialize();
+  assert.equal((await db.runMigrations()).length, 1);
+  assert.equal((await db.runMigrations()).length, 0);
+  const uploads = db.getRepository(uploadsEntity.uploadSchema);
+  const appOrigin = 'http://127.0.0.1:3800';
+  async function startApp() {
+    const app = await uploadsApp.createUploadsApp({
+      ...settings,
+      APP_ORIGIN: appOrigin,
+      AUTH_ORIGIN: address(authServer),
+      APP_PORT: 3003,
+      UPLOADS_STORAGE_DIR: storageDir,
+      UPLOADS_INTERNAL_TOKEN: token,
+    });
+    apps.add(app);
+    await app.listen(0, '127.0.0.1');
+    return app;
+  }
+
+  let app = await startApp();
+  let origin = await app.getUrl();
+  const publicPath = '/api/v1/uploads';
+  const content = 'id,price\r\n1,30\r\n';
+  const requestKey = randomUUID();
+  const authorization = 'Bearer ' + token;
+  const authHeaders = { Authorization: authorization };
+  const ownerHeaders = { Cookie: ownerCookie };
+
+  function send(
+    key: string,
+    value: string | Uint8Array<ArrayBuffer> = content,
+    name = 'input.csv',
+    browserOrigin = appOrigin,
+  ): Promise<Response> {
+    const form = new FormData();
+    form.set('upload_request_key', key);
+    form.set('file', new Blob([value]), name);
+    return fetch(origin + publicPath, {
+      method: 'POST',
+      headers: { Cookie: ownerCookie, Origin: browserOrigin },
+      body: form,
+    });
+  }
+
+  function lookup(key: string, cookie = ownerCookie): Promise<Response> {
+    return fetch(origin + publicPath + '/by-request/' + key, { headers: { Cookie: cookie } });
+  }
+
+  await t.test('rejects unfinished multipart bodies without metadata or bytes', async () => {
+    await assertError(await lookup(requestKey), 404, 'RESOURCE_UNAVAILABLE');
+    const boundary = 'be05-unterminated';
+    const body =
+      '--' +
+      boundary +
+      '\r\nContent-Disposition: form-data; name="upload_request_key"\r\n\r\n' +
+      requestKey +
+      '\r\n--' +
+      boundary +
+      '\r\nContent-Disposition: form-data; name="file"; filename="input.csv"\r\n\r\n' +
+      content;
+    const response = await fetch(origin + publicPath, {
+      method: 'POST',
+      headers: { ...ownerHeaders, Origin: appOrigin, 'Content-Type': 'multipart/form-data; boundary=' + boundary },
+      body,
+    });
+    await assertError(response, 400, 'INVALID_REQUEST');
+
+    const checkedSession = new Promise<void>((ready) => authServer.once('request', () => ready()));
+    const interrupted = request(origin + publicPath, {
+      method: 'POST',
+      headers: {
+        ...ownerHeaders,
+        Origin: appOrigin,
+        'Content-Type': 'multipart/form-data; boundary=' + boundary,
+        'Content-Length': Buffer.byteLength(body) + 100,
+      },
+    });
+    const closed = new Promise<void>((ready) => interrupted.once('close', ready));
+    interrupted.on('error', () => undefined);
+    interrupted.write(body);
+    await checkedSession;
+    interrupted.destroy();
+    await closed;
+    await assertError(await lookup(requestKey), 404, 'RESOURCE_UNAVAILABLE');
+    assert.equal(await uploads.count(), 0);
+    assert.deepEqual(await readdir(storageDir), []);
+  });
+
+  await t.test('accepts 10 MiB exactly and rejects 10 MiB plus one byte', async () => {
+    const max = uploadTypes.maxUploadBytes;
+    const valid = 'col\n' + 'x'.repeat(max - 4);
+    const filename = '\u0434\u0430\u043d\u043d\u044b\u0435.csv';
+    const accepted = await readUpload(await send(randomUUID(), valid, filename), 201);
+    assert.equal(accepted.original_name, filename);
+    assert.equal(accepted.size_bytes, max);
+    const key = randomUUID();
+    await assertError(await send(key, valid + 'x'), 413, 'UPLOAD_TOO_LARGE');
+    await assertError(await lookup(key), 404, 'RESOURCE_UNAVAILABLE');
+    assert.equal(await uploads.count(), 1);
+    assert.equal((await readdir(storageDir)).length, 1);
+  });
+
+  await t.test('validates structure and UTF-8 before publishing a CSV', async () => {
+    const key = randomUUID();
+    await assertError(await send(key, '"unterminated'), 422, 'INPUT_INVALID');
+    await assertError(await send(key, new Uint8Array([0xc3, 0x28])), 422, 'INPUT_INVALID');
+    await assertError(await send(key, 'id,id\n1,2'), 422, 'INPUT_INVALID');
+    await assertError(await send(key, content, 'input.png'), 415, 'UNSUPPORTED_FILE_TYPE');
+    await assertError(await lookup(key), 404, 'RESOURCE_UNAVAILABLE');
+  });
+
+  await t.test('publishes the bytes before metadata and recovers concurrent repeats across restart', async () => {
+    const responses = await Promise.all([send(requestKey), send(requestKey)]);
+    const [first, second] = await Promise.all(responses.map((response) => readUpload(response, 201)));
+    assert.ok(first && second);
+    assert.deepEqual(first, second);
+    const inputId = first.id;
+    const record = await uploads.findOneByOrFail({ id: inputId });
+    assert.equal(record.ownerId, ownerId);
+    assert.equal(record.sha256, createHash('sha256').update(content).digest('hex'));
+    assert.equal(await readFile(join(storageDir, record.storageKey + '.csv'), 'utf-8'), content);
+    assert.equal((await readdir(storageDir)).length, 2);
+
+    await app.close();
+    apps.delete(app);
+    app = await startApp();
+    origin = await app.getUrl();
+    assert.deepEqual(await readUpload(await lookup(requestKey), 200), first);
+    assert.deepEqual(await readUpload(await send(requestKey), 201), first);
+    await assertError(await send(requestKey, 'id,price\n1,31'), 409, 'REQUEST_KEY_CONFLICT');
+    await assertError(await lookup(requestKey, otherCookie), 404, 'RESOURCE_UNAVAILABLE');
+    await assertError(
+      await fetch(origin + publicPath + '/' + inputId, { headers: { Cookie: otherCookie } }),
+      404,
+      'RESOURCE_UNAVAILABLE',
+    );
+    await assertError(await fetch(origin + publicPath + '/' + inputId), 401, 'AUTH_REQUIRED');
+    await assertError(
+      await fetch(origin + publicPath, { method: 'POST', headers: ownerHeaders }),
+      403,
+      'ORIGIN_FORBIDDEN',
+    );
+  });
+
+  await t.test('rejects same-size corruption on both lookups, retry and executor read', async () => {
+    const key = randomUUID();
+    const accepted = await readUpload(await send(key), 201);
+    const record = await uploads.findOneByOrFail({ id: accepted.id });
+    const stored = join(storageDir, record.storageKey + '.csv');
+    const changed = content.replace('1,30', '1,90');
+    assert.notEqual(changed, content);
+    assert.equal(Buffer.byteLength(changed), record.sizeBytes);
+    await writeFile(stored, changed);
+
+    const publicUpload = origin + publicPath + '/' + accepted.id;
+    const internalUpload = origin + '/internal/v1/uploads/' + accepted.id + '?owner_id=' + ownerId;
+    await assertError(await fetch(publicUpload, { headers: ownerHeaders }), 404, 'RESOURCE_UNAVAILABLE');
+    await assertError(await lookup(key), 404, 'RESOURCE_UNAVAILABLE');
+    await assertError(await send(key), 404, 'RESOURCE_UNAVAILABLE');
+    await assertError(await fetch(internalUpload, { headers: authHeaders }), 404, 'RESOURCE_UNAVAILABLE');
+    assert.equal(await readFile(stored, 'utf8'), changed);
+
+    await writeFile(stored, content);
+    assert.deepEqual(await readUpload(await send(key), 201), accepted);
+  });
+
+  await t.test('accepts uploads from the local Swagger origin and documents error responses', async () => {
+    assert.equal((await fetch(origin + '/swagger/')).status, 200);
+    await readUpload(await send(randomUUID(), content, 'input.csv', origin), 201);
+    await assertError(
+      await fetch(origin + publicPath, { method: 'POST', headers: { Origin: origin } }),
+      401,
+      'AUTH_REQUIRED',
+    );
+    await assertError(await send(randomUUID(), content, 'input.csv', 'http://127.0.0.1:3801'), 403, 'ORIGIN_FORBIDDEN');
+    await assertError(await send(randomUUID(), content, 'input.csv', 'https://other.example'), 403, 'ORIGIN_FORBIDDEN');
+
+    const response = await fetch(origin + '/swagger/json');
+    assert.equal(response.status, 200);
+    const payload: unknown = await response.json();
+    const document = z
+      .object({
+        paths: z.object({
+          '/api/v1/uploads': z.object({ post: z.object({ responses: z.record(z.string(), z.unknown()) }) }),
+        }),
+      })
+      .parse(payload);
+    const responses = document.paths[publicPath].post.responses;
+    for (const status of ['201', '400', '401', '403', '404', '409', '410', '413', '415', '422', '500', '503']) {
+      assert.ok(Object.hasOwn(responses, status), 'Missing Swagger response ' + status);
+    }
+    const errorResponse = z.object({
+      content: z.object({
+        'application/json': z.object({
+          schema: z.object({
+            properties: z.object({
+              error: z.object({ properties: z.object({ code: z.object({ enum: z.array(z.string()) }) }) }),
+            }),
+          }),
+        }),
+      }),
+    });
+    const errorCodes = (status: string) =>
+      errorResponse.parse(responses[status]).content['application/json'].schema.properties.error.properties.code.enum;
+    assert.deepEqual(errorCodes('403'), ['ORIGIN_FORBIDDEN']);
+    assert.deepEqual(errorCodes('410'), ['UPLOAD_EXPIRED', 'UPLOAD_DELETED']);
+  });
+
+  await t.test('keeps production uploads restricted to APP_ORIGIN', async () => {
+    const previous = process.env.NODE_ENV;
+    process.env.NODE_ENV = 'production';
+    try {
+      const production = await startApp();
+      const productionOrigin = await production.getUrl();
+      assert.equal((await fetch(productionOrigin + '/swagger/json')).status, 404);
+      const form = new FormData();
+      form.set('upload_request_key', randomUUID());
+      form.set('file', new Blob([content]), 'input.csv');
+      await assertError(
+        await fetch(productionOrigin + publicPath, {
+          method: 'POST',
+          headers: { Cookie: ownerCookie, Origin: productionOrigin },
+          body: form,
+        }),
+        403,
+        'ORIGIN_FORBIDDEN',
+      );
+      await readUpload(
+        await fetch(productionOrigin + publicPath, {
+          method: 'POST',
+          headers: { Cookie: ownerCookie, Origin: appOrigin },
+          body: form,
+        }),
+        201,
+      );
+    } finally {
+      if (previous === undefined) {
+        delete process.env.NODE_ENV;
+      } else {
+        process.env.NODE_ENV = previous;
+      }
+    }
+  });
+
+  await t.test('registers a checked, immutable output for the authenticated attempt', async () => {
+    const attemptId = randomUUID();
+    const path = origin + '/internal/v1/attempts/' + attemptId + '/output';
+    const sendOutput = (value: string, id = ownerId) => {
+      const form = new FormData();
+      form.set('owner_id', id);
+      form.set('file', new Blob([value]), 'output.csv');
+      return fetch(path, { method: 'POST', headers: authHeaders, body: form });
+    };
+    await assertError(await fetch(path, { method: 'POST', headers: ownerHeaders }), 401, 'AUTH_REQUIRED');
+    await assertError(await sendOutput('a,b\n1'), 422, 'INPUT_INVALID');
+    assert.equal(await uploads.countBy({ sourceAttemptId: attemptId }), 0);
+
+    const output = 'id,price\n';
+    const results = await Promise.all([sendOutput(output), sendOutput(output)]);
+    const ids = await Promise.all(
+      results.map(async (response) => {
+        assert.equal(response.status, 201);
+        const payload: unknown = await response.json();
+        return outputReference.parse(payload).upload_id;
+      }),
+    );
+    const [id] = ids;
+    assert.ok(id);
+    assert.deepEqual(ids, [id, id]);
+    const record = await uploads.findOneByOrFail({ sourceAttemptId: attemptId });
+    assert.equal(record.id, id);
+    assert.equal(record.ownerId, ownerId);
+    await assertError(await sendOutput(content), 409, 'ATTEMPT_OUTPUT_CONFLICT');
+    await assertError(await sendOutput(output, otherId), 409, 'ATTEMPT_OUTPUT_CONFLICT');
+
+    const internal = origin + '/internal/v1/uploads/' + id + '?owner_id=';
+    await assertError(await fetch(internal + ownerId, { headers: ownerHeaders }), 401, 'AUTH_REQUIRED');
+    await assertError(await fetch(internal + otherId, { headers: authHeaders }), 404, 'RESOURCE_UNAVAILABLE');
+    const result = await fetch(internal + ownerId, { headers: authHeaders });
+    assert.equal(result.status, 200);
+    assert.equal(await result.text(), output);
+
+    const stored = join(storageDir, record.storageKey + '.csv');
+    await writeFile(stored, 'id,other\n');
+    await assertError(await fetch(internal + ownerId, { headers: authHeaders }), 404, 'RESOURCE_UNAVAILABLE');
+    await assertError(await sendOutput(output), 404, 'RESOURCE_UNAVAILABLE');
+    await rm(stored);
+    await assertError(
+      await fetch(origin + publicPath + '/' + id, { headers: ownerHeaders }),
+      404,
+      'RESOURCE_UNAVAILABLE',
+    );
+    assert.equal(await uploads.countBy({ sourceAttemptId: attemptId }), 1);
+  });
+});

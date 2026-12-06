@@ -7,13 +7,13 @@ import { createHttpApp } from '../../../libs/bootstrap/src/http';
 import { setupSwagger } from '../../../libs/bootstrap/src/swagger';
 import { sessionCookieName } from '../../../libs/shared/src/contracts/session-cookie';
 import { DatabaseShutdown } from '../../../libs/shared/src/database/database-shutdown';
+import { AUTH_ORIGIN, AuthClient } from '../../../libs/shared/src/modules/auth-client/services/auth-client.service';
 import type { WorkflowsEnvironment } from './configs/schema.config';
 import { WORKFLOWS_SETTINGS } from './configs/schema.config';
 import { workflowsDataSource } from './configs/workflows-data-source';
 import { WorkflowsController } from './domain/workflow/controllers/workflows.controller';
 import { WorkflowsRepository } from './domain/workflow/repositories/workflows.repository';
 import { WorkflowsService } from './domain/workflow/services/workflows.service';
-import { AuthClient } from './modules/auth-client/services/auth-client.service';
 
 @Module({})
 class AppModule {}
@@ -25,6 +25,7 @@ export async function createWorkflowsApp(config: WorkflowsEnvironment): Promise<
       controllers: [WorkflowsController],
       providers: [
         { provide: WORKFLOWS_SETTINGS, useValue: config },
+        { provide: AUTH_ORIGIN, useValue: config.AUTH_ORIGIN },
         { provide: DataSource, useFactory: () => workflowsDataSource(config).initialize() },
         DatabaseShutdown,
         AuthClient,

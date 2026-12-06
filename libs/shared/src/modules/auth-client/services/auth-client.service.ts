@@ -1,16 +1,16 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { z } from 'zod';
 
-import { RequestError } from '../../../../../../libs/bootstrap/src/http';
-import type { WorkflowsEnvironment } from '../../../configs/schema.config';
-import { WORKFLOWS_SETTINGS } from '../../../configs/schema.config';
+import { RequestError } from '../../../../../bootstrap/src/http';
 
 const authSession = z.object({ user: z.object({ id: z.uuid() }) });
 const sessionToken = /^[A-Za-z0-9_-]{43}$/;
 
+export const AUTH_ORIGIN = Symbol('AUTH_ORIGIN');
+
 @Injectable()
 export class AuthClient {
-  constructor(@Inject(WORKFLOWS_SETTINGS) private readonly settings: WorkflowsEnvironment) {}
+  constructor(@Inject(AUTH_ORIGIN) private readonly origin: string) {}
 
   async getOwnerId(cookieName: string, token: string | undefined): Promise<string> {
     if (token === undefined || !sessionToken.test(token)) {
@@ -18,7 +18,7 @@ export class AuthClient {
     }
 
     try {
-      const response = await fetch(this.settings.AUTH_ORIGIN + '/api/v1/auth/session', {
+      const response = await fetch(this.origin + '/api/v1/auth/session', {
         headers: { Cookie: cookieName + '=' + token },
         redirect: 'error',
         signal: AbortSignal.timeout(3000),

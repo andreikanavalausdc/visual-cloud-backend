@@ -6,9 +6,9 @@ import type { z } from 'zod';
 
 import { RequestError } from '../../../../../../libs/bootstrap/src/http';
 import { sessionCookieName } from '../../../../../../libs/shared/src/contracts/session-cookie';
+import { AuthClient } from '../../../../../../libs/shared/src/modules/auth-client/services/auth-client.service';
 import type { WorkflowsEnvironment } from '../../../configs/schema.config';
 import { WORKFLOWS_SETTINGS } from '../../../configs/schema.config';
-import { AuthClient } from '../../../modules/auth-client/services/auth-client.service';
 import {
   createWorkflowDTO,
   mapGraphDTOToGraphInput,

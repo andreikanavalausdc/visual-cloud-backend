@@ -1,0 +1,38 @@
+{
+  "$schema": "../../node_modules/nx/schemas/project-schema.json",
+  "name": "uploads",
+  "sourceRoot": "apps/uploads/src",
+  "projectType": "application",
+  "implicitDependencies": ["bootstrap", "shared"],
+  "targets": {
+    "build": {
+      "executor": "nx:run-commands",
+      "cache": true,
+      "inputs": [
+        "default",
+        "^default",
+        "buildConfig",
+        "{workspaceRoot}/tools/uploads/**/*",
+        "{workspaceRoot}/tools/provision-service-database.ts"
+      ],
+      "outputs": ["{workspaceRoot}/dist/apps/uploads"],
+      "options": { "command": "tsc --project apps/uploads/tsconfig.app.json" }
+    },
+    "provision-database": {
+      "executor": "nx:run-commands",
+      "dependsOn": ["build", "visual-cloud-backend:db-up"],
+      "options": { "command": "node --env-file=envs/.env.db dist/apps/uploads/tools/uploads/provision-database.js" }
+    },
+    "migrate": {
+      "executor": "nx:run-commands",
+      "dependsOn": ["provision-database"],
+      "options": { "command": "node --env-file=envs/.env.uploads dist/apps/uploads/tools/uploads/migrate.js" }
+    },
+    "serve": {
+      "executor": "nx:run-commands",
+      "dependsOn": ["migrate"],
+      "continuous": true,
+      "options": { "command": "node --env-file=envs/.env.uploads dist/apps/uploads/apps/uploads/src/main.js" }
+    }
+  }
+}
