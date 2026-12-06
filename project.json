@@ -4,7 +4,7 @@
   "targets": {
     "build": {
       "executor": "nx:noop",
-      "dependsOn": ["auth:build", "users:build"]
+      "dependsOn": ["auth:build", "users:build", "workflows:build"]
     },
     "db-up": {
       "executor": "nx:run-commands",
@@ -12,7 +12,7 @@
     },
     "prepare-runtime": {
       "executor": "nx:noop",
-      "dependsOn": ["auth:migrate", "users:build"]
+      "dependsOn": ["auth:migrate", "users:build", "workflows:migrate"]
     },
     "typecheck": {
       "executor": "nx:run-commands",

@@ -1,0 +1,5 @@
+{
+  "extends": "../../tsconfig.build.json",
+  "compilerOptions": { "outDir": "../../dist/apps/workflows" },
+  "include": ["src", "../../tools/workflows"]
+}

@@ -16,7 +16,11 @@ export const publicErrors = {
   INVALID_CREDENTIALS: { status: 401, message: 'Email or password is incorrect' },
   ORIGIN_FORBIDDEN: { status: 403, message: 'Request origin is not allowed' },
   RESOURCE_UNAVAILABLE: { status: 404, message: 'Resource is unavailable' },
+  VERSION_CONFLICT: { status: 409, message: 'Workflow has a newer published version' },
+  REQUEST_KEY_CONFLICT: { status: 409, message: 'Request key was already used for a different save' },
   REQUEST_TOO_LARGE: { status: 413, message: 'Request is too large' },
+  GRAPH_INVALID: { status: 422, message: 'Workflow graph is invalid' },
+  PARAMETERS_INVALID: { status: 422, message: 'Operation parameters are invalid' },
   SERVICE_UNAVAILABLE: { status: 503, message: 'Service is temporarily unavailable' },
   INTERNAL_ERROR: { status: 500, message: 'Unexpected service error' },
 };
@@ -24,7 +28,14 @@ export const publicErrors = {
 type ErrorCode = keyof typeof publicErrors;
 
 interface RequestErrorOptions extends ErrorOptions {
-  fieldErrors?: { path: string; code: string; message: string }[];
+  fieldErrors?: {
+    path: string;
+    code: string;
+    message: string;
+    node_client_id?: string;
+    edge?: { source_client_id: string; target_client_id: string };
+  }[];
+  currentVersionId?: string;
 }
 
 export class RequestError extends Error {
@@ -63,6 +74,7 @@ class SafeHttpErrors implements ExceptionFilter {
           code,
           message: details.message,
           field_errors: requestDetails?.fieldErrors ?? [],
+          current_version_id: requestDetails?.currentVersionId,
           retryable: code === 'SERVICE_UNAVAILABLE',
           correlation_id: randomUUID(),
         },
@@ -70,7 +82,11 @@ class SafeHttpErrors implements ExceptionFilter {
   }
 }
 
-export async function createHttpApp(module: DynamicModule, browserOrigin?: string): Promise<NestExpressApplication> {
+export async function createHttpApp(
+  module: DynamicModule,
+  browserOrigin?: string,
+  bodyLimit = '8kb',
+): Promise<NestExpressApplication> {
   const app = await NestFactory.create<NestExpressApplication>(module, {
     abortOnError: false,
     bodyParser: false,
@@ -80,7 +96,7 @@ export async function createHttpApp(module: DynamicModule, browserOrigin?: strin
   if (browserOrigin !== undefined) {
     app.enableCors({ origin: browserOrigin, credentials: true, methods: ['GET', 'POST'] });
   }
-  app.use(json({ limit: '8kb' }));
+  app.use(json({ limit: bodyLimit }));
   app.useGlobalFilters(new SafeHttpErrors());
   return app;
 }

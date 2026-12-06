@@ -17,6 +17,7 @@ import usersDatabase from '../apps/users/src/configs/users-data-source.js';
 import account from '../apps/users/src/domain/user/entities/user.schema.js';
 import accountPassword from '../apps/users/src/modules/password-hashing/password.js';
 import databaseConfig from '../libs/shared/src/configs/database.config.js';
+import { registerWorkflowCases } from './workflows.cases.mjs';
 
 const browserOrigin = 'http://127.0.0.1:3800';
 const publicProfile = { id: randomUUID(), email: 'be03@example.test', username: 'be03' };
@@ -285,5 +286,41 @@ await test('BE-03 Users and Auth over HTTP with isolated PostgreSQL databases', 
     assert.equal(await errorCode(await authFetch('session', { headers: { Cookie: active } }), 401), 'AUTH_REQUIRED');
     assert.equal(await sessions.count(), 0);
     assert.equal(await errorCode(await authFetch('login', init), 401), 'INVALID_CREDENTIALS');
+  });
+
+  await t.test('BE-04 Workflows over HTTP with real Users, Auth and PostgreSQL', async (workflowTests) => {
+    const database = 'be04_workflows_' + suffix;
+    await admin.query('CREATE DATABASE ' + database + ' OWNER ' + authRole.username);
+    createdDatabases.push(database);
+    await admin.query('REVOKE CONNECT ON DATABASE ' + database + ' FROM PUBLIC');
+    await profiles.update({ id: publicProfile.id }, { isActive: true });
+
+    const otherProfile = { id: randomUUID(), email: 'be04-other@example.test', username: 'be04-other' };
+    await profiles.insert({
+      ...otherProfile,
+      passwordHash: await accountPassword.hashPassword(password),
+      isActive: true,
+    });
+    const owner = sessionCookie(await authFetch('login', jsonBody(credentials)));
+    const other = sessionCookie(await authFetch('login', jsonBody({ email: otherProfile.email, password })));
+
+    await registerWorkflowCases(workflowTests, {
+      config: {
+        ...authDatabaseSettings,
+        DB_DATABASE: database,
+        APP_ORIGIN: browserOrigin,
+        AUTH_ORIGIN: authOrigin,
+        APP_PORT: 3002,
+      },
+      cookie: owner,
+      otherCookie: other,
+      logout: async () => {
+        const response = await authFetch('logout', {
+          method: 'POST',
+          headers: { Origin: browserOrigin, Cookie: owner },
+        });
+        assert.equal(response.status, 204);
+      },
+    });
   });
 });

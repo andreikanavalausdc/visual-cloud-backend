@@ -1,0 +1,83 @@
+import { Injectable } from '@nestjs/common';
+
+import type {
+  ListWorkflowsParams,
+  OperationVersion,
+  OwnerResourceParams,
+  SavedVersion,
+  SaveWorkflowInput,
+  SaveWorkflowResult,
+  WorkflowListItem,
+} from '../contracts/workflow.types';
+import { RequestKeyConflictError, VersionConflictError, WorkflowUnavailableError } from '../exceptions/workflow.error';
+import { validateGraph } from '../helpers/validate-graph.helper';
+import { WorkflowsRepository } from '../repositories/workflows.repository';
+
+const pageSize = 50;
+
+@Injectable()
+export class WorkflowsService {
+  constructor(private readonly workflows: WorkflowsRepository) {}
+
+  listOperations(): Promise<OperationVersion[]> {
+    return this.workflows.listOperations();
+  }
+
+  async list(params: ListWorkflowsParams): Promise<{ items: WorkflowListItem[]; nextCursor: string | null }> {
+    const rows = await this.workflows.list(params, pageSize + 1);
+    const items = rows.slice(0, pageSize);
+    return { items, nextCursor: rows.length > pageSize ? (items.at(-1)?.id ?? null) : null };
+  }
+
+  async getWorkflow(params: OwnerResourceParams): Promise<WorkflowListItem> {
+    const workflow = await this.workflows.findWorkflow(params);
+    if (!workflow) {
+      throw new WorkflowUnavailableError();
+    }
+    return workflow;
+  }
+
+  async getVersion(params: OwnerResourceParams): Promise<SavedVersion> {
+    const version = await this.workflows.findPublishedVersion(params);
+    if (!version) {
+      throw new WorkflowUnavailableError();
+    }
+    return version;
+  }
+
+  async getSave(params: OwnerResourceParams): Promise<SaveWorkflowResult> {
+    const save = await this.workflows.findSave(params);
+    if (!save) {
+      throw new WorkflowUnavailableError();
+    }
+    return save;
+  }
+
+  save(input: SaveWorkflowInput): Promise<SaveWorkflowResult> {
+    return this.workflows.withSaveTransaction(input, async (transaction) => {
+      const recorded = await transaction.findRecordedSave(input);
+      if (recorded === 'conflict') {
+        throw new RequestKeyConflictError();
+      }
+      if (recorded !== null) {
+        return recorded;
+      }
+
+      let version = 1;
+      if (input.kind === 'revise') {
+        const latest = await transaction.lockWorkflow({ ownerId: input.ownerId, id: input.workflowId });
+        if (latest === null) {
+          throw new WorkflowUnavailableError();
+        }
+        if (latest.id !== input.baseVersionId) {
+          throw new VersionConflictError(latest.id);
+        }
+        version = latest.version + 1;
+      }
+
+      const operations = await transaction.findOperations(input.graph.nodes.map((node) => node.operationVersionId));
+      validateGraph(input.graph, operations);
+      return transaction.publish(input, version);
+    });
+  }
+}

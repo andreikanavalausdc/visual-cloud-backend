@@ -1,0 +1,32 @@
+{
+  "$schema": "../../node_modules/nx/schemas/project-schema.json",
+  "name": "workflows",
+  "sourceRoot": "apps/workflows/src",
+  "projectType": "application",
+  "implicitDependencies": ["bootstrap", "shared"],
+  "targets": {
+    "build": {
+      "executor": "nx:run-commands",
+      "cache": true,
+      "inputs": ["default", "^default", "buildConfig", "{workspaceRoot}/tools/workflows/**/*"],
+      "outputs": ["{workspaceRoot}/dist/apps/workflows"],
+      "options": { "command": "tsc --project apps/workflows/tsconfig.app.json" }
+    },
+    "provision-database": {
+      "executor": "nx:run-commands",
+      "dependsOn": ["build", "visual-cloud-backend:db-up"],
+      "options": { "command": "node --env-file=envs/.env.db dist/apps/workflows/tools/workflows/provision-database.js" }
+    },
+    "migrate": {
+      "executor": "nx:run-commands",
+      "dependsOn": ["provision-database"],
+      "options": { "command": "node --env-file=envs/.env.workflows dist/apps/workflows/tools/workflows/migrate.js" }
+    },
+    "serve": {
+      "executor": "nx:run-commands",
+      "dependsOn": ["migrate"],
+      "continuous": true,
+      "options": { "command": "node --env-file=envs/.env.workflows dist/apps/workflows/apps/workflows/src/main.js" }
+    }
+  }
+}
