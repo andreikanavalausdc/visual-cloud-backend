@@ -3,9 +3,9 @@
   "compilerOptions": {
     "noEmit": false,
     "noEmitOnError": true,
-    "rootDir": "./src",
+    "rootDir": ".",
     "outDir": "./dist"
   },
-  "include": ["src"],
+  "include": ["apps", "libs", "tools"],
   "exclude": ["**/*.spec.ts", "**/*.test.ts"]
 }

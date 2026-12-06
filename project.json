@@ -1,0 +1,34 @@
+{
+  "$schema": "./node_modules/nx/schemas/project-schema.json",
+  "name": "visual-cloud-backend",
+  "targets": {
+    "build": {
+      "executor": "nx:noop",
+      "dependsOn": ["auth:build", "users:build"]
+    },
+    "db-up": {
+      "executor": "nx:run-commands",
+      "options": { "command": "docker compose --env-file envs/.env.db up -d --wait postgres" }
+    },
+    "prepare-runtime": {
+      "executor": "nx:noop",
+      "dependsOn": ["auth:migrate", "users:build"]
+    },
+    "typecheck": {
+      "executor": "nx:run-commands",
+      "options": { "command": "tsc --noEmit" }
+    },
+    "lint": {
+      "executor": "nx:run-commands",
+      "options": { "command": "eslint . --max-warnings 0" }
+    },
+    "test": {
+      "executor": "nx:run-commands",
+      "dependsOn": ["db-up"],
+      "options": {
+        "commands": ["tsc --project tsconfig.test.json", "node --env-file=envs/.env.db dist/tests/test/auth.test.mjs"],
+        "parallel": false
+      }
+    }
+  }
+}

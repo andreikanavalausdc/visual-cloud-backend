@@ -1,0 +1,106 @@
+import 'reflect-metadata';
+
+import { randomUUID } from 'node:crypto';
+
+import type { ArgumentsHost, DynamicModule, ExceptionFilter } from '@nestjs/common';
+import { Catch, HttpException } from '@nestjs/common';
+import { NestFactory } from '@nestjs/core';
+import type { NestExpressApplication } from '@nestjs/platform-express';
+import type { Response } from 'express';
+import { json } from 'express';
+import { ZodError } from 'zod';
+
+export const publicErrors = {
+  INVALID_REQUEST: { status: 400, message: 'Invalid request' },
+  AUTH_REQUIRED: { status: 401, message: 'Sign in to continue' },
+  INVALID_CREDENTIALS: { status: 401, message: 'Email or password is incorrect' },
+  ORIGIN_FORBIDDEN: { status: 403, message: 'Request origin is not allowed' },
+  RESOURCE_UNAVAILABLE: { status: 404, message: 'Resource is unavailable' },
+  REQUEST_TOO_LARGE: { status: 413, message: 'Request is too large' },
+  SERVICE_UNAVAILABLE: { status: 503, message: 'Service is temporarily unavailable' },
+  INTERNAL_ERROR: { status: 500, message: 'Unexpected service error' },
+};
+
+type ErrorCode = keyof typeof publicErrors;
+
+interface RequestErrorOptions extends ErrorOptions {
+  fieldErrors?: { path: string; code: string; message: string }[];
+}
+
+export class RequestError extends Error {
+  constructor(
+    readonly code: ErrorCode,
+    readonly details?: RequestErrorOptions,
+  ) {
+    super(publicErrors[code].message, details);
+  }
+}
+
+@Catch()
+class SafeHttpErrors implements ExceptionFilter {
+  catch(error: unknown, host: ArgumentsHost): void {
+    const response = host.switchToHttp().getResponse<Response>();
+    const status =
+      error instanceof HttpException
+        ? error.getStatus()
+        : error instanceof Error && 'status' in error && typeof error.status === 'number'
+          ? error.status
+          : 500;
+    const codesByStatus: Record<number, ErrorCode> = {
+      400: 'INVALID_REQUEST',
+      401: 'AUTH_REQUIRED',
+      404: 'RESOURCE_UNAVAILABLE',
+      413: 'REQUEST_TOO_LARGE',
+    };
+    const code = error instanceof RequestError ? error.code : (codesByStatus[status] ?? 'INTERNAL_ERROR');
+    const details = publicErrors[code];
+    const requestDetails = error instanceof RequestError ? error.details : undefined;
+    response
+      .set('Cache-Control', 'no-store')
+      .status(details.status)
+      .json({
+        error: {
+          code,
+          message: details.message,
+          field_errors: requestDetails?.fieldErrors ?? [],
+          retryable: code === 'SERVICE_UNAVAILABLE',
+          correlation_id: randomUUID(),
+        },
+      });
+  }
+}
+
+export async function createHttpApp(module: DynamicModule, browserOrigin?: string): Promise<NestExpressApplication> {
+  const app = await NestFactory.create<NestExpressApplication>(module, {
+    abortOnError: false,
+    bodyParser: false,
+    logger: false,
+  });
+  app.disable('x-powered-by');
+  if (browserOrigin !== undefined) {
+    app.enableCors({ origin: browserOrigin, credentials: true, methods: ['GET', 'POST'] });
+  }
+  app.use(json({ limit: '8kb' }));
+  app.useGlobalFilters(new SafeHttpErrors());
+  return app;
+}
+
+export async function listenOnLoopback(app: NestExpressApplication, port: number): Promise<void> {
+  app.enableShutdownHooks();
+  try {
+    await app.listen(port, '127.0.0.1');
+  } catch (error) {
+    await app.close();
+    throw error;
+  }
+}
+
+export function reportStartupFailure(component: string, error: unknown): void {
+  if (error instanceof ZodError) {
+    const fields = error.issues.map((issue) => issue.path.join('.')).join(', ');
+    console.error(component + ': invalid configuration (' + fields + ')');
+  } else {
+    console.error(component + ': startup failed');
+  }
+  process.exitCode = 1;
+}

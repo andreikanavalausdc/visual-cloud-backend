@@ -7,20 +7,46 @@
     "node": ">=24"
   },
   "scripts": {
-    "typecheck": "tsc --noEmit",
-    "lint": "eslint . --max-warnings 0",
+    "typecheck": "nx run visual-cloud-backend:typecheck",
+    "lint": "nx run visual-cloud-backend:lint",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
-    "build": "tsc --project tsconfig.build.json"
+    "build": "nx run visual-cloud-backend:build",
+    "test": "nx run visual-cloud-backend:test",
+    "start:users": "nx serve users",
+    "start:auth": "nx serve auth",
+    "serve:all": "nx run-many -t serve -p users auth --parallel=2 --outputStyle=stream",
+    "start:all": "nx run visual-cloud-backend:prepare-runtime && pm2 start ecosystem.config.js",
+    "stop:all": "pm2 stop visual-cloud-users visual-cloud-auth",
+    "migrate:auth": "nx run auth:migrate",
+    "provision:user": "nx run users:provision",
+    "docker:up": "nx run visual-cloud-backend:db-up",
+    "docker:down": "docker compose --env-file envs/.env.db down"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
+    "@types/express": "^5.0.6",
     "@types/node": "^24.0.0",
     "eslint": "^10.13.0",
     "eslint-plugin-simple-import-sort": "^14.0.0",
     "eslint-plugin-unused-imports": "^4.4.1",
+    "nx": "24.0.2",
+    "pm2": "7.1.4",
     "prettier": "^3.9.10",
     "typescript": "~6.0.3",
     "typescript-eslint": "^8.72.1"
+  },
+  "dependencies": {
+    "@nestjs/common": "^11.2.12",
+    "@nestjs/core": "^11.2.12",
+    "@nestjs/platform-express": "^11.2.12",
+    "@nestjs/swagger": "11.4.7",
+    "cookie": "^1.1.1",
+    "express": "^5.3.0",
+    "pg": "^8.23.1",
+    "reflect-metadata": "^0.2.2",
+    "rxjs": "^7.8.2",
+    "typeorm": "^0.3.31",
+    "zod": "^4.6.7"
   }
 }

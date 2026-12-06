@@ -1,0 +1,6 @@
+{
+  "$schema": "../../node_modules/nx/schemas/project-schema.json",
+  "name": "bootstrap",
+  "sourceRoot": "libs/bootstrap/src",
+  "projectType": "library"
+}

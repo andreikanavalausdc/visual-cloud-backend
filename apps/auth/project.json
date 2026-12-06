@@ -1,0 +1,27 @@
+{
+  "$schema": "../../node_modules/nx/schemas/project-schema.json",
+  "name": "auth",
+  "sourceRoot": "apps/auth/src",
+  "projectType": "application",
+  "implicitDependencies": ["bootstrap", "shared"],
+  "targets": {
+    "build": {
+      "executor": "nx:run-commands",
+      "cache": true,
+      "inputs": ["default", "^default", "buildConfig", "{workspaceRoot}/tools/auth/**/*"],
+      "outputs": ["{workspaceRoot}/dist/apps/auth"],
+      "options": { "command": "tsc --project apps/auth/tsconfig.app.json" }
+    },
+    "migrate": {
+      "executor": "nx:run-commands",
+      "dependsOn": ["build", "visual-cloud-backend:db-up"],
+      "options": { "command": "node --env-file=envs/.env.auth dist/apps/auth/tools/auth/migrate.js" }
+    },
+    "serve": {
+      "executor": "nx:run-commands",
+      "dependsOn": ["migrate"],
+      "continuous": true,
+      "options": { "command": "node --env-file=envs/.env.auth dist/apps/auth/apps/auth/src/main.js" }
+    }
+  }
+}

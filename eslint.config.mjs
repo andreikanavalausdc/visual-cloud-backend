@@ -5,8 +5,12 @@ import unusedImports from 'eslint-plugin-unused-imports';
 import tseslint from 'typescript-eslint';
 
 export default defineConfig(
-  globalIgnores(['dist/', 'coverage/']),
+  globalIgnores(['.nx/', 'dist/', 'coverage/']),
   js.configs.recommended,
+  {
+    files: ['ecosystem.config.js'],
+    languageOptions: { sourceType: 'commonjs', globals: { __dirname: 'readonly' } },
+  },
   {
     files: ['**/*.{ts,cts,mts}'],
     extends: [tseslint.configs.recommendedTypeChecked],

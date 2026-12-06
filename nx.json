@@ -1,0 +1,18 @@
+{
+  "$schema": "./node_modules/nx/schemas/nx-schema.json",
+  "defaultBase": "main",
+  "workspaceLayout": { "appsDir": "apps", "libsDir": "libs" },
+  "analytics": false,
+  "useDaemonProcess": false,
+  "tui": { "enabled": false },
+  "namedInputs": {
+    "default": ["{projectRoot}/**/*"],
+    "buildConfig": [
+      "{workspaceRoot}/tsconfig.json",
+      "{workspaceRoot}/tsconfig.build.json",
+      "{workspaceRoot}/package.json",
+      "{workspaceRoot}/package-lock.json",
+      { "runtime": "node --version" }
+    ]
+  }
+}

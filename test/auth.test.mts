@@ -1,0 +1,289 @@
+import 'reflect-metadata';
+
+import assert from 'node:assert/strict';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import { test } from 'node:test';
+
+import type { NestExpressApplication } from '@nestjs/platform-express';
+import { DataSource } from 'typeorm';
+import { z } from 'zod';
+
+import authAppModule from '../apps/auth/src/app.module.js';
+import authDatabase from '../apps/auth/src/configs/auth-data-source.js';
+import authSession from '../apps/auth/src/domain/session/entities/session.schema.js';
+import usersAppModule from '../apps/users/src/app.module.js';
+import usersDatabase from '../apps/users/src/configs/users-data-source.js';
+import account from '../apps/users/src/domain/user/entities/user.schema.js';
+import accountPassword from '../apps/users/src/modules/password-hashing/password.js';
+import databaseConfig from '../libs/shared/src/configs/database.config.js';
+
+const browserOrigin = 'http://127.0.0.1:3800';
+const publicProfile = { id: randomUUID(), email: 'be03@example.test', username: 'be03' };
+const password = randomBytes(24).toString('base64url');
+const credentials = { email: publicProfile.email, password };
+
+function jsonBody(payload: object): RequestInit {
+  return {
+    method: 'POST',
+    headers: { Origin: browserOrigin, 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  };
+}
+
+async function errorCode(response: Response, status: number): Promise<string> {
+  assert.equal(response.status, status);
+  const body: unknown = await response.json();
+  return z.object({ error: z.object({ code: z.string() }) }).parse(body).error.code;
+}
+
+function sessionCookie(response: Response): string {
+  const header = response.headers.get('set-cookie');
+  assert.ok(header);
+  assert.match(header, /^vcp_session=[A-Za-z0-9_-]{43}; /);
+  assert.match(header, /HttpOnly/i);
+  assert.match(header, /SameSite=Lax/i);
+  assert.match(header, /Max-Age=28800/i);
+  const [cookie] = header.split(';');
+  assert.ok(cookie);
+  return cookie;
+}
+
+await test('BE-03 Users and Auth over HTTP with isolated PostgreSQL databases', async (t) => {
+  const base = databaseConfig.databaseEnvironment.parse(process.env);
+  const suffix = randomBytes(6).toString('hex');
+  const usersDb = 'be03_users_' + suffix;
+  const authDb = 'be03_auth_' + suffix;
+  const usersRole = { username: 'be03_users_role_' + suffix, password: randomBytes(24).toString('hex') };
+  const authRole = { username: 'be03_auth_role_' + suffix, password: randomBytes(24).toString('hex') };
+  const admin = await new DataSource({
+    type: 'postgres',
+    ...databaseConfig.databaseOptions(base),
+    synchronize: false,
+  }).initialize();
+  const createdDatabases: string[] = [];
+  const createdRoles: string[] = [];
+  const apps = new Set<NestExpressApplication>();
+  const connections: DataSource[] = [];
+  t.after(async () => {
+    const closed = await Promise.allSettled([
+      ...Array.from(apps, (app) => app.close()),
+      ...connections.map((connection) => connection.destroy()),
+    ]);
+    try {
+      for (const name of createdDatabases) {
+        await admin.query('DROP DATABASE ' + name);
+      }
+      for (const name of createdRoles) {
+        await admin.query('DROP ROLE ' + name);
+      }
+    } finally {
+      await admin.destroy();
+    }
+    for (const result of closed) {
+      if (result.status === 'rejected') {
+        throw new Error('Failed to close a test service or database', { cause: result.reason });
+      }
+    }
+  });
+
+  for (const role of [usersRole, authRole]) {
+    await admin.query('CREATE ROLE ' + role.username + " LOGIN PASSWORD '" + role.password + "'");
+    createdRoles.push(role.username);
+  }
+  for (const { database, role } of [
+    { database: usersDb, role: usersRole.username },
+    { database: authDb, role: authRole.username },
+  ]) {
+    await admin.query('CREATE DATABASE ' + database + (database === authDb ? ' OWNER ' + role : ''));
+    createdDatabases.push(database);
+    await admin.query('REVOKE CONNECT ON DATABASE ' + database + ' FROM PUBLIC');
+    await admin.query('GRANT CONNECT ON DATABASE ' + database + ' TO ' + role);
+  }
+
+  const usersSettings = {
+    ...base,
+    DB_DATABASE: usersDb,
+    DB_USERNAME: usersRole.username,
+    DB_PASSWORD: usersRole.password,
+  };
+  const authDatabaseSettings = {
+    ...base,
+    DB_DATABASE: authDb,
+    DB_USERNAME: authRole.username,
+    DB_PASSWORD: authRole.password,
+  };
+  const usersAdmin = await usersDatabase.usersDataSource({ ...base, DB_DATABASE: usersDb }).initialize();
+  connections.push(usersAdmin);
+  await usersAdmin.query(await readFile('docker/postgres/users.sql', 'utf8'));
+  await usersAdmin.query('GRANT USAGE ON SCHEMA app TO ' + usersRole.username);
+  await usersAdmin.query('GRANT SELECT ON app.users TO ' + usersRole.username);
+  const profiles = usersAdmin.getRepository(account.userSchema);
+  await profiles.insert({
+    ...publicProfile,
+    passwordHash: await accountPassword.hashPassword(password),
+    isActive: true,
+  });
+
+  const authData = await authDatabase.authDataSource(authDatabaseSettings).initialize();
+  connections.push(authData);
+  assert.equal((await authData.runMigrations()).length, 1);
+  assert.equal((await authData.runMigrations()).length, 0);
+  const sessions = authData.getRepository(authSession.sessionSchema);
+  const internalToken = randomBytes(32).toString('base64url');
+  const usersApp = await usersAppModule.createUsersApp({
+    ...usersSettings,
+    USERS_INTERNAL_TOKEN: internalToken,
+    APP_PORT: 3001,
+  });
+  apps.add(usersApp);
+  await usersApp.listen(0, '127.0.0.1');
+  const usersOrigin = await usersApp.getUrl();
+  const authSettings = {
+    ...authDatabaseSettings,
+    APP_ORIGIN: browserOrigin,
+    USERS_ORIGIN: usersOrigin,
+    USERS_INTERNAL_TOKEN: internalToken,
+    APP_PORT: 3000,
+  };
+  let authApp = await authAppModule.createAuthApp(authSettings);
+  apps.add(authApp);
+  await authApp.listen(0, '127.0.0.1');
+  let authOrigin = await authApp.getUrl();
+  const authFetch = (path: string, init?: RequestInit): Promise<Response> =>
+    fetch(authOrigin + '/api/v1/auth/' + path, init);
+
+  await t.test('Swagger publishes separate contracts for public Auth and internal Users', async () => {
+    const operation = z.object({
+      security: z.array(z.record(z.string(), z.array(z.string()))).optional(),
+      responses: z.record(z.string(), z.unknown()),
+    });
+    const specification = z.object({
+      openapi: z.string(),
+      paths: z.record(z.string(), z.record(z.string(), operation)),
+      components: z.object({ securitySchemes: z.record(z.string(), z.unknown()) }),
+    });
+
+    for (const { origin, title } of [
+      { origin: authOrigin, title: 'Visual Cloud Auth API' },
+      { origin: usersOrigin, title: 'Visual Cloud Users API' },
+    ]) {
+      const ui = await fetch(origin + '/swagger');
+      assert.equal(ui.status, 200);
+      assert.ok((await ui.text()).includes(title));
+    }
+
+    const auth = specification.parse(await (await fetch(authOrigin + '/swagger/json')).json());
+    assert.deepEqual(Object.keys(auth.paths).sort(), [
+      '/api/v1/auth/login',
+      '/api/v1/auth/logout',
+      '/api/v1/auth/session',
+    ]);
+    assert.deepEqual(auth.paths['/api/v1/auth/session']?.get?.security, [{ session: [] }]);
+    assert.deepEqual(Object.keys(auth.paths['/api/v1/auth/logout']?.post?.responses ?? {}).sort(), [
+      '204',
+      '403',
+      '500',
+    ]);
+    assert.equal(z.object({ name: z.string() }).parse(auth.components.securitySchemes.session).name, 'vcp_session');
+
+    const usersResponse = await fetch(usersOrigin + '/swagger/json');
+    assert.equal(usersResponse.status, 200);
+    const usersJson = await usersResponse.text();
+    assert.ok(!usersJson.includes(internalToken));
+    const users = specification.parse(JSON.parse(usersJson));
+    assert.deepEqual(Object.keys(users.paths).sort(), [
+      '/internal/v1/users/verify-credentials',
+      '/internal/v1/users/{id}',
+    ]);
+    assert.deepEqual(users.paths['/internal/v1/users/{id}']?.get?.security, [{ 'users-internal': [] }]);
+  });
+
+  await t.test('rejects anonymous access and protects the internal Users endpoint', async () => {
+    assert.equal(await errorCode(await authFetch('session'), 401), 'AUTH_REQUIRED');
+    const internal = await fetch(usersOrigin + '/internal/v1/users/' + publicProfile.id);
+    assert.equal(await errorCode(internal, 401), 'AUTH_REQUIRED');
+    await assert.rejects(
+      usersDatabase.usersDataSource({ ...authDatabaseSettings, DB_DATABASE: usersDb }).initialize(),
+      {
+        code: '42501',
+      },
+    );
+  });
+
+  await t.test('wrong passwords and unknown accounts return the same error without creating a session', async () => {
+    for (const input of [
+      { ...credentials, password: 'incorrect' },
+      { ...credentials, email: 'missing@example.test' },
+    ]) {
+      const response = await authFetch('login', jsonBody(input));
+      assert.equal(response.headers.get('set-cookie'), null);
+      assert.equal(await errorCode(response, 401), 'INVALID_CREDENTIALS');
+    }
+    assert.equal(await sessions.count(), 0);
+  });
+
+  let cookie = '';
+  await t.test('prepared account signs in and only the token hash is stored', async () => {
+    const response = await authFetch('login', jsonBody({ ...credentials, email: ' BE03@example.test ' }));
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('cache-control'), 'no-store');
+    assert.equal(response.headers.get('access-control-allow-origin'), browserOrigin);
+    cookie = sessionCookie(response);
+    const body: unknown = await response.json();
+    const profile = z.object({ user: z.unknown(), capabilities: z.object({ registration: z.boolean() }) }).parse(body);
+    assert.deepEqual(profile.user, publicProfile);
+    assert.equal(profile.capabilities.registration, false);
+    const token = cookie.slice(cookie.indexOf('=') + 1);
+    const stored = await sessions.findOneByOrFail({ userId: publicProfile.id });
+    assert.equal(stored.tokenHash, createHash('sha256').update(token).digest('hex'));
+    assert.notEqual(stored.tokenHash, token);
+    assert.equal((await authFetch('session', { headers: { Cookie: cookie } })).status, 200);
+  });
+
+  await t.test('a session survives an Auth restart and logout rejects replay of its cookie', async () => {
+    await authApp.close();
+    apps.delete(authApp);
+    authApp = await authAppModule.createAuthApp(authSettings);
+    apps.add(authApp);
+    await authApp.listen(0, '127.0.0.1');
+    authOrigin = await authApp.getUrl();
+    const response = await authFetch('session', { headers: { Cookie: cookie } });
+    assert.equal(response.status, 200);
+    await response.json();
+
+    const forgedLogout = await authFetch('logout', {
+      method: 'POST',
+      headers: { Origin: 'https://other.example.test', Cookie: cookie },
+    });
+    assert.equal(await errorCode(forgedLogout, 403), 'ORIGIN_FORBIDDEN');
+    assert.equal(await sessions.count(), 1);
+
+    const logout = await authFetch('logout', { method: 'POST', headers: { Origin: browserOrigin, Cookie: cookie } });
+    assert.equal(logout.status, 204);
+    assert.match(logout.headers.get('set-cookie') ?? '', /^vcp_session=; /);
+    assert.equal(await sessions.count(), 0);
+    assert.equal(await errorCode(await authFetch('session', { headers: { Cookie: cookie } }), 401), 'AUTH_REQUIRED');
+  });
+
+  await t.test('successful re-login rotates the token and expired or inactive sessions are rejected', async () => {
+    const init = jsonBody(credentials);
+    const first = sessionCookie(await authFetch('login', init));
+    const rotated = sessionCookie(
+      await authFetch('login', {
+        ...init,
+        headers: { Origin: browserOrigin, 'Content-Type': 'application/json', Cookie: first },
+      }),
+    );
+    assert.notEqual(rotated, first);
+    assert.equal(await errorCode(await authFetch('session', { headers: { Cookie: first } }), 401), 'AUTH_REQUIRED');
+    await sessions.update({ userId: publicProfile.id }, { expiresAt: new Date(0) });
+    assert.equal(await errorCode(await authFetch('session', { headers: { Cookie: rotated } }), 401), 'AUTH_REQUIRED');
+
+    const active = sessionCookie(await authFetch('login', init));
+    await profiles.update({ id: publicProfile.id }, { isActive: false });
+    assert.equal(await errorCode(await authFetch('session', { headers: { Cookie: active } }), 401), 'AUTH_REQUIRED');
+    assert.equal(await sessions.count(), 0);
+    assert.equal(await errorCode(await authFetch('login', init), 401), 'INVALID_CREDENTIALS');
+  });
+});

@@ -1,0 +1,29 @@
+{
+  "$schema": "../../node_modules/nx/schemas/project-schema.json",
+  "name": "users",
+  "sourceRoot": "apps/users/src",
+  "projectType": "application",
+  "implicitDependencies": ["bootstrap", "shared"],
+  "targets": {
+    "build": {
+      "executor": "nx:run-commands",
+      "cache": true,
+      "inputs": ["default", "^default", "buildConfig", "{workspaceRoot}/tools/users/**/*"],
+      "outputs": ["{workspaceRoot}/dist/apps/users"],
+      "options": { "command": "tsc --project apps/users/tsconfig.app.json" }
+    },
+    "provision": {
+      "executor": "nx:run-commands",
+      "dependsOn": ["build", "visual-cloud-backend:db-up"],
+      "options": {
+        "command": "node --env-file=envs/.env.db --env-file-if-exists=envs/.env.provision dist/apps/users/tools/users/provision.js"
+      }
+    },
+    "serve": {
+      "executor": "nx:run-commands",
+      "dependsOn": ["build", "visual-cloud-backend:db-up"],
+      "continuous": true,
+      "options": { "command": "node --env-file=envs/.env.users dist/apps/users/apps/users/src/main.js" }
+    }
+  }
+}

@@ -1,7 +1,10 @@
+/.idea
+/.nx/
 node_modules/
 dist/
 coverage/
 .env
 .env.*
 !.env.example
+!/envs/examples/.env.example.*
 *.log
