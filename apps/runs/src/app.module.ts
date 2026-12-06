@@ -15,6 +15,8 @@ import { RunsController } from './domain/run/controllers/runs.controller';
 import { RunsRepository } from './domain/run/repositories/runs.repository';
 import { RunDeliveryService } from './domain/run/services/run-delivery.service';
 import { RunsService } from './domain/run/services/runs.service';
+import { SelectionRepository } from './domain/selection/repositories/selection.repository';
+import { SelectionService } from './domain/selection/services/selection.service';
 import { RunClients } from './modules/run-clients/services/run-clients.service';
 
 @Module({})
@@ -34,6 +36,8 @@ export async function createRunsApp(settings: RunsEnvironment): Promise<NestExpr
         RunClients,
         RunsRepository,
         RunsService,
+        SelectionRepository,
+        SelectionService,
         RunDeliveryService,
       ],
     },

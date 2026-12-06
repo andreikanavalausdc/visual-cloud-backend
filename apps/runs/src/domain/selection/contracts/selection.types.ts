@@ -1,0 +1,143 @@
+import { z } from 'zod';
+
+import type { CreateRunSnapshot, Operation, UploadSnapshot } from '../../run/contracts/run.types';
+import { operation, runPriority } from '../../run/contracts/run.types';
+
+export const runtimeEnvironment = z.enum(['WORKER', 'LAMBDA', 'FARGATE']);
+const version = z.object({ id: z.uuid(), version: z.int().positive() });
+const runtimeConfiguration = version.extend({
+  environment: runtimeEnvironment,
+  region: z.string().min(1),
+  executionModel: z.string().min(1),
+  cpuUnits: z.int().positive().nullable(),
+  memoryMib: z.int().positive(),
+});
+const positiveInt = z.int().positive();
+const nonnegativeInt = z.int().nonnegative();
+
+export const selectionProfile = z.object({
+  id: z.uuid(),
+  definition: z.object({
+    policy: version.extend({
+      balancedTimeWeight: z.number().min(0).max(1),
+      minimumSamples: positiveInt,
+      referenceBytes: positiveInt,
+      referenceMs: positiveInt,
+      workflowOverheadMs: nonnegativeInt,
+      operationFactors: z.record(operation.shape.code, z.number().positive()),
+      fallbackOrder: runtimeEnvironment.array(),
+    }),
+    costModel: version.extend({
+      currency: z.string().regex(/^[A-Z]{3}$/),
+      rateDate: z.iso.date(),
+      accountingScope: z.string().min(1),
+      runOverheadNano: nonnegativeInt,
+    }),
+    runtimes: runtimeConfiguration
+      .extend({
+        operations: operation.pick({ code: true, version: true }).array(),
+        maxInputBytes: positiveInt,
+        timeoutMs: positiveInt,
+        overheadMs: nonnegativeInt,
+        processingFactor: z.number().positive(),
+        cpuSecondNano: nonnegativeInt,
+        memoryGibSecondNano: nonnegativeInt,
+        requestNano: nonnegativeInt,
+      })
+      .array(),
+    observations: z
+      .object({
+        id: z.uuid(),
+        configurationId: z.uuid(),
+        operation: operation.pick({ code: true, version: true }),
+        minBytes: positiveInt,
+        maxBytes: positiveInt,
+        sampleCount: positiveInt,
+        medianProcessingMs: positiveInt,
+        medianEndToEndMs: positiveInt,
+      })
+      .refine((sample) => sample.minBytes <= sample.maxBytes && sample.medianProcessingMs <= sample.medianEndToEndMs)
+      .array(),
+  }),
+});
+
+export type SelectionProfile = z.infer<typeof selectionProfile>;
+export type RunPriority = z.infer<typeof runPriority>;
+
+export const evidence = z.enum(['MEASURED', 'LIMITED', 'UNAVAILABLE']);
+export const predictedCostPattern = /^\d+\.\d{9}$/;
+const money = z.string().regex(predictedCostPattern);
+export const forecastBlockReason = z.enum(['NO_ELIGIBLE_RUNTIME', 'FORECAST_UNAVAILABLE']);
+export const exclusionReason = z.enum(['OPERATION_UNSUPPORTED', 'INPUT_TOO_LARGE', 'TIMEOUT_EXCEEDED']);
+const candidate = z.object({
+  id: z.uuid(),
+  runtimeConfiguration,
+  eligible: z.boolean(),
+  exclusionReason: exclusionReason.nullable(),
+  predictedMs: positiveInt.nullable(),
+  predictedCost: money.nullable(),
+  evidenceLevel: evidence,
+  uncertaintyNote: z.string().nullable(),
+  observationId: z.uuid().nullable(),
+  sampleCount: nonnegativeInt,
+});
+export type DecisionCandidate = z.infer<typeof candidate>;
+
+export const runtimeDecision = z.object({
+  id: z.uuid(),
+  executionId: z.uuid(),
+  attempt: positiveInt,
+  inputUploadId: z.uuid(),
+  policyVersion: version,
+  costModel: selectionProfile.shape.definition.shape.costModel.omit({ runOverheadNano: true }),
+  createdAt: z.iso.datetime(),
+  sealedAt: z.iso.datetime(),
+  selectedCandidateId: z.uuid().nullable(),
+  isFallback: z.boolean(),
+  explanation: z.string(),
+  candidates: candidate.array(),
+  failureCode: forecastBlockReason.nullable(),
+});
+export type RuntimeDecision = z.infer<typeof runtimeDecision>;
+
+const forecastAlternative = z.object({
+  priority: runPriority,
+  predictedMs: nonnegativeInt.nullable(),
+  predictedCost: money.nullable(),
+  evidenceLevel: evidence,
+  uncertaintyNote: z.string().nullable(),
+  launchAllowed: z.boolean(),
+  blockingReason: forecastBlockReason.nullable(),
+});
+export type ForecastAlternative = z.infer<typeof forecastAlternative>;
+
+export const forecastSet = z.object({
+  id: z.uuid(),
+  workflowVersionId: z.uuid(),
+  inputUploadId: z.uuid(),
+  policyVersionId: z.uuid(),
+  costModelId: z.uuid(),
+  generatedAt: z.iso.datetime(),
+  expiresAt: z.iso.datetime(),
+  currency: z.string(),
+  rateDate: z.iso.date(),
+  accountingScope: z.string(),
+  alternatives: forecastAlternative.array().length(runPriority.options.length),
+});
+export type ForecastSet = z.infer<typeof forecastSet>;
+
+export interface ForecastParams {
+  ownerId: string;
+  workflowVersionId: string;
+  input: UploadSnapshot;
+  steps: CreateRunSnapshot['steps'];
+}
+
+export interface SelectRuntimeInput {
+  executionId: string;
+  attempt: number;
+  input: UploadSnapshot;
+  operation: Operation;
+  priority: RunPriority;
+  profileId: string;
+}

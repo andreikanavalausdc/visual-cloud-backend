@@ -17,11 +17,17 @@ import { sessionCookieName } from '../../../../../../libs/shared/src/contracts/s
 import { AuthClient } from '../../../../../../libs/shared/src/modules/auth-client/services/auth-client.service';
 import type { RunsEnvironment } from '../../../configs/schema.config';
 import { RUNS_SETTINGS } from '../../../configs/schema.config';
-import { createRunDTO } from '../contracts/run.dto';
+import { SelectionError } from '../../selection/exceptions/selection.error';
+import type { ForecastSetRTO } from '../contracts/forecast.rto';
+import { mapForecastSetToRTO } from '../contracts/forecast.rto';
+import { createRunDTO, forecastDTO } from '../contracts/run.dto';
 import type { AcceptedRunRTO, RunSnapshotRTO } from '../contracts/run.rto';
 import { mapAcceptedRunToRTO, mapRunSnapshotToRTO } from '../contracts/run.rto';
 import type { SessionCredentials } from '../contracts/run.types';
 import { resourceId, runPriority } from '../contracts/run.types';
+import type { RunNodeRTO } from '../contracts/run-node.rto';
+import { mapRunNodeToRTO } from '../contracts/run-node.rto';
+import { forecastSetOpenApiSchema, runNodeOpenApiSchema } from '../contracts/selection.openapi';
 import { RunRequestKeyConflictError, RunUnavailableError } from '../exceptions/run.error';
 import { RunsService } from '../services/runs.service';
 
@@ -46,6 +52,9 @@ function toHttpError(error: unknown): never {
   if (error instanceof RunRequestKeyConflictError) {
     throw new RequestError('REQUEST_KEY_CONFLICT');
   }
+  if (error instanceof SelectionError) {
+    throw new RequestError(error.code);
+  }
   throw error;
 }
 
@@ -59,6 +68,32 @@ export class RunsController {
     @Inject(RUNS_SETTINGS) private readonly settings: RunsEnvironment,
   ) {}
 
+  @Post('workflow-versions/:id/forecasts')
+  @Header('Cache-Control', 'no-store')
+  @ApiCreatedResponse({ description: 'Forecasts for the three workflow priorities', schema: forecastSetOpenApiSchema })
+  @ApiHttpError('AUTH_REQUIRED')
+  @ApiHttpError('ORIGIN_FORBIDDEN')
+  @ApiHttpError('RESOURCE_UNAVAILABLE')
+  @ApiHttpError('FORECAST_UNAVAILABLE')
+  @ApiBody({
+    schema: {
+      type: 'object',
+      required: ['input_upload_id'],
+      properties: { input_upload_id: { type: 'string', format: 'uuid' } },
+    },
+  })
+  async forecast(@Req() request: Request, @Param('id') id: string, @Body() body: unknown): Promise<ForecastSetRTO> {
+    const { ownerId, session } = await this.authenticate(request);
+    if (!allowsBrowserWriteOrigin(request, this.settings.APP_ORIGIN)) {
+      throw new RequestError('ORIGIN_FORBIDDEN');
+    }
+    const dto = parseDTO(forecastDTO, body);
+    const forecast = await this.runs
+      .forecast({ ownerId, workflowVersionId: parseDTO(resourceId, id), inputUploadId: dto.input_upload_id }, session)
+      .catch(toHttpError);
+    return mapForecastSetToRTO(forecast);
+  }
+
   @Post('runs')
   @Header('Cache-Control', 'no-store')
   @ApiCreatedResponse({ description: 'Run accepted' })
@@ -67,7 +102,8 @@ export class RunsController {
   @ApiHttpError('AUTH_REQUIRED')
   @ApiHttpError('ORIGIN_FORBIDDEN')
   @ApiHttpError('RESOURCE_UNAVAILABLE')
-  @ApiHttpError('REQUEST_KEY_CONFLICT')
+  @ApiHttpError('REQUEST_KEY_CONFLICT', 'FORECAST_STALE')
+  @ApiHttpError('FORECAST_UNAVAILABLE', 'NO_ELIGIBLE_RUNTIME')
   @ApiHttpError('REQUEST_TOO_LARGE')
   @ApiHttpError('INTERNAL_ERROR')
   @ApiHttpError('SERVICE_UNAVAILABLE')
@@ -80,7 +116,12 @@ export class RunsController {
         input_upload_id: { type: 'string', format: 'uuid' },
         priority: { type: 'string', enum: runPriority.options },
         request_key: { type: 'string', format: 'uuid' },
-        forecast_id: { type: 'string', enum: ['local'] },
+        forecast_id: {
+          oneOf: [
+            { type: 'string', format: 'uuid' },
+            { type: 'string', enum: ['local'] },
+          ],
+        },
       },
     },
   })
@@ -102,6 +143,7 @@ export class RunsController {
           inputUploadId: dto.input_upload_id,
           priority: dto.priority,
           requestKey: dto.request_key,
+          forecastId: dto.forecast_id === 'local' ? undefined : dto.forecast_id,
         },
         session,
       )
@@ -134,6 +176,23 @@ export class RunsController {
     const { ownerId } = await this.authenticate(request);
     const snapshot = await this.runs.getSnapshot({ ownerId, id: parseDTO(resourceId, id) }).catch(toHttpError);
     return mapRunSnapshotToRTO(snapshot);
+  }
+
+  @Get('runs/:runId/nodes/:nodeId')
+  @Header('Cache-Control', 'no-store')
+  @ApiOkResponse({ description: 'Block details and recorded runtime selections', schema: runNodeOpenApiSchema })
+  @ApiHttpError('AUTH_REQUIRED')
+  @ApiHttpError('RESOURCE_UNAVAILABLE')
+  async getNode(
+    @Req() request: Request,
+    @Param('runId') runId: string,
+    @Param('nodeId') nodeId: string,
+  ): Promise<RunNodeRTO> {
+    const { ownerId } = await this.authenticate(request);
+    const node = await this.runs
+      .getNode({ ownerId, runId: parseDTO(resourceId, runId), nodeId: parseDTO(resourceId, nodeId) })
+      .catch(toHttpError);
+    return mapRunNodeToRTO(node);
   }
 
   private async authenticate(request: Request): Promise<{ ownerId: string; session: SessionCredentials }> {

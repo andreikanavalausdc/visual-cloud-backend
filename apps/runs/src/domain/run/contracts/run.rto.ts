@@ -19,7 +19,7 @@ export interface RunSnapshotRTO {
   observed_at: string;
   run: Omit<AcceptedRunRTO, 'run_id'> & {
     id: string;
-    policy_version_id: null;
+    policy_version_id: string | null;
     started_at: string | null;
     finished_at: string | null;
     error_code: string | null;
@@ -71,7 +71,7 @@ export function mapRunSnapshotToRTO({ run, nodes }: RunSnapshot): RunSnapshotRTO
       status: run.status,
       workflow_version_id: run.workflowVersionId,
       input_upload_id: run.inputUploadId,
-      policy_version_id: null,
+      policy_version_id: run.policyVersionId,
       priority: run.priority,
       accepted_at: run.acceptedAt.toISOString(),
       started_at: run.startedAt?.toISOString() ?? null,

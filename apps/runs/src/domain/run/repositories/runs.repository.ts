@@ -5,6 +5,7 @@ import type { EntityManager } from 'typeorm';
 import { DataSource } from 'typeorm';
 import { z } from 'zod';
 
+import { SelectionService } from '../../selection/services/selection.service';
 import type {
   AcceptedRun,
   ClaimedAttempt,
@@ -12,21 +13,43 @@ import type {
   CreateRunInput,
   CreateRunSnapshot,
   CsvDelimiter,
+  Operation,
   RunParams,
   RunRequestParams,
   RunSnapshot,
+  UploadSnapshot,
 } from '../contracts/run.types';
-import { acceptedRun, claimedAttempt, executionSnapshot, storedRunSnapshot } from '../contracts/run.types';
+import {
+  acceptedRun,
+  claimedAttempt,
+  executionSnapshot,
+  operation,
+  runPriority,
+  storedRunSnapshot,
+} from '../contracts/run.types';
+import type { RunNode, RunNodeParams } from '../contracts/run-node.types';
+import { runNode } from '../contracts/run-node.types';
 
 const acceptedColumns = `
   id, status, workflow_version_id AS "workflowVersionId", input_upload_id AS "inputUploadId",
-  priority, accepted_at AS "acceptedAt"`;
+  priority, forecast_id AS "forecastId", accepted_at AS "acceptedAt"`;
 const idRow = z.object({ id: z.uuid() }).array();
+const nextExecution = z
+  .object({
+    id: z.uuid(),
+    operation,
+    priority: runPriority,
+    profileId: z.uuid().nullable(),
+  })
+  .array();
 const leaseMilliseconds = 20_000;
 
 @Injectable()
 export class RunsRepository {
-  constructor(private readonly database: DataSource) {}
+  constructor(
+    private readonly database: DataSource,
+    private readonly selection: SelectionService,
+  ) {}
 
   findByRequest(params: RunRequestParams): Promise<AcceptedRun | null> {
     return this.lookupRequest(this.database.manager, params);
@@ -42,11 +65,19 @@ export class RunsRepository {
 
   create(input: CreateRunInput, snapshot: CreateRunSnapshot): Promise<{ run: AcceptedRun; created: boolean }> {
     return this.database.transaction(async (manager) => {
+      await manager.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [
+        input.ownerId + ':' + input.workflowVersionId + ':' + input.requestKey,
+      ]);
+      const existing = await this.lookupRequest(manager, input);
+      if (existing) {
+        return { run: existing, created: false };
+      }
+
+      const profile = await this.selection.resolveLaunchProfile(manager, input);
       const rows: unknown = await manager.query(
         `INSERT INTO app.runs (id, owner_id, workflow_version_id, input_upload_id, request_key, priority,
-                              workflow_snapshot, input_snapshot)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-         ON CONFLICT (owner_id, workflow_version_id, request_key) DO NOTHING
+                              workflow_snapshot, input_snapshot, selection_profile_id, forecast_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
          RETURNING ${acceptedColumns}`,
         [
           randomUUID(),
@@ -57,15 +88,13 @@ export class RunsRepository {
           input.priority,
           snapshot.workflow,
           snapshot.input,
+          profile.id,
+          input.forecastId ?? null,
         ],
       );
       const [run] = acceptedRun.array().parse(rows);
       if (!run) {
-        const existing = await this.lookupRequest(manager, input);
-        if (!existing) {
-          throw new Error('Concurrent run record is missing');
-        }
-        return { run: existing, created: false };
+        throw new Error('Created run record is missing');
       }
 
       const steps = snapshot.steps.map((step, position) => ({
@@ -84,8 +113,17 @@ export class RunsRepository {
          FROM JSONB_TO_RECORDSET($2::jsonb) AS step(id uuid, node_id uuid, position integer, operation jsonb)`,
         [run.id, JSON.stringify(steps)],
       );
-      await this.prepareAttempt(manager, first.id, run.inputUploadId, ',');
-      return { run, created: true };
+      const failure = await this.prepareBlock(manager, {
+        runId: run.id,
+        executionId: first.id,
+        position: 0,
+        operation: first.operation,
+        priority: input.priority,
+        profileId: profile.id,
+        upload: snapshot.input,
+        delimiter: ',',
+      });
+      return { run: failure ? { ...run, status: 'FAILED' } : run, created: true };
     });
   }
 
@@ -94,7 +132,9 @@ export class RunsRepository {
       const rows: unknown = await manager.query(
         `SELECT ${acceptedColumns}, revision, started_at AS "startedAt", finished_at AS "finishedAt",
                 error_code AS "errorCode", safe_error_message AS "safeErrorMessage",
-                workflow_snapshot AS workflow, input_snapshot AS input
+                workflow_snapshot AS workflow, input_snapshot AS input,
+                (SELECT definition->'policy'->>'id' FROM app.selection_profiles WHERE id = selection_profile_id)
+                  AS "policyVersionId"
          FROM app.runs WHERE id = $1 AND owner_id = $2`,
         [params.id, params.ownerId],
       );
@@ -115,6 +155,37 @@ export class RunsRepository {
       );
       return { run, nodes: executionSnapshot.array().parse(executions) };
     });
+  }
+
+  async findNode(params: RunNodeParams): Promise<RunNode | null> {
+    const rows: unknown = await this.database.query(
+      `SELECT node.run_id AS "runId", node.id AS "executionId", node.node_id AS "nodeId",
+              node.operation, node.status, node.status_reason AS "statusReason",
+              COALESCE(
+                (SELECT JSONB_AGG(decision ORDER BY attempt) FROM app.selection_decisions WHERE execution_id = node.id),
+                '[]'::jsonb
+              ) AS decisions,
+              CASE WHEN current_attempt.id IS NOT NULL THEN JSONB_BUILD_OBJECT(
+                'id', current_attempt.id,
+                'selectionDecisionId', current_attempt.selection_decision_id,
+                'status', current_attempt.status,
+                'queuedAt', current_attempt.queued_at,
+                'startedAt', current_attempt.started_at,
+                'finishedAt', current_attempt.finished_at,
+                'errorCode', CASE WHEN current_attempt.status = 'FAILED' THEN run.error_code END,
+                'safeErrorMessage', CASE WHEN current_attempt.status = 'FAILED' THEN run.safe_error_message END,
+                'input', CASE WHEN node.position = 0 THEN run.input_snapshot ELSE upstream_attempt.output END,
+                'output', current_attempt.output
+              ) END AS attempt
+       FROM app.node_executions AS node
+       JOIN app.runs AS run ON run.id = node.run_id
+       LEFT JOIN app.task_attempts AS current_attempt ON current_attempt.execution_id = node.id
+       LEFT JOIN app.node_executions AS upstream ON upstream.run_id = run.id AND upstream.position = node.position - 1
+       LEFT JOIN app.task_attempts AS upstream_attempt ON upstream_attempt.execution_id = upstream.id
+       WHERE node.run_id = $1 AND node.node_id = $2 AND run.owner_id = $3`,
+      [params.runId, params.nodeId, params.ownerId],
+    );
+    return runNode.array().parse(rows)[0] ?? null;
   }
 
   claimAttempt(): Promise<ClaimedAttempt | null> {
@@ -180,27 +251,31 @@ export class RunsRepository {
       ]);
 
       if (!succeeded) {
-        await manager.query(
-          `UPDATE app.node_executions SET status = 'SKIPPED', status_reason = 'PREVIOUS_BLOCK_FAILED'
-           WHERE run_id = $1 AND position > $2`,
-          [attempt.runId, attempt.position],
-        );
-        await manager.query(
-          `UPDATE app.runs SET status = 'FAILED', finished_at = NOW(), error_code = $2, safe_error_message = $3,
-                               revision = revision + 1 WHERE id = $1`,
-          [attempt.runId, result.code, result.message],
-        );
+        await this.failRun(manager, attempt, result);
         return;
       }
 
       const rows: unknown = await manager.query(
-        `SELECT id FROM app.node_executions WHERE run_id = $1 AND position = $2`,
+        `SELECT node.id, node.operation, run.priority, run.selection_profile_id AS "profileId"
+         FROM app.node_executions AS node JOIN app.runs AS run ON run.id = node.run_id
+         WHERE node.run_id = $1 AND node.position = $2`,
         [attempt.runId, attempt.position + 1],
       );
-      const [next] = idRow.parse(rows);
+      const [next] = nextExecution.parse(rows);
       if (next) {
-        await this.prepareAttempt(manager, next.id, result.output.id, outputDelimiter);
-        await manager.query('UPDATE app.runs SET revision = revision + 1 WHERE id = $1', [attempt.runId]);
+        const failure = await this.prepareBlock(manager, {
+          runId: attempt.runId,
+          executionId: next.id,
+          position: attempt.position + 1,
+          operation: next.operation,
+          priority: next.priority,
+          profileId: next.profileId,
+          upload: result.output,
+          delimiter: outputDelimiter,
+        });
+        if (!failure) {
+          await manager.query('UPDATE app.runs SET revision = revision + 1 WHERE id = $1', [attempt.runId]);
+        }
       } else {
         await manager.query(
           `UPDATE app.runs SET status = 'SUCCEEDED', finished_at = NOW(), revision = revision + 1 WHERE id = $1`,
@@ -226,18 +301,65 @@ export class RunsRepository {
     });
   }
 
-  private async prepareAttempt(
+  private async failRun(
     manager: EntityManager,
-    executionId: string,
-    uploadId: string,
-    delimiter: CsvDelimiter,
+    params: { runId: string; position: number },
+    error: { code: string; message: string },
   ): Promise<void> {
+    await manager.query(
+      `UPDATE app.node_executions SET status = 'SKIPPED', status_reason = 'PREVIOUS_BLOCK_FAILED'
+       WHERE run_id = $1 AND position > $2`,
+      [params.runId, params.position],
+    );
+    await manager.query(
+      `UPDATE app.runs SET status = 'FAILED', finished_at = NOW(), error_code = $2, safe_error_message = $3,
+                           revision = revision + 1 WHERE id = $1`,
+      [params.runId, error.code, error.message],
+    );
+  }
+
+  private async prepareBlock(
+    manager: EntityManager,
+    params: {
+      runId: string;
+      executionId: string;
+      position: number;
+      upload: UploadSnapshot;
+      delimiter: CsvDelimiter;
+      operation: Operation;
+      priority: z.infer<typeof runPriority>;
+      profileId: string | null;
+    },
+  ): Promise<boolean> {
+    let decisionId: string | null = null;
+    if (params.profileId) {
+      const decision = await this.selection.selectRuntime(manager, {
+        executionId: params.executionId,
+        attempt: 1,
+        input: params.upload,
+        operation: params.operation,
+        priority: params.priority,
+        profileId: params.profileId,
+      });
+      if (decision.failureCode) {
+        await manager.query("UPDATE app.node_executions SET status = 'FAILED', status_reason = $2 WHERE id = $1", [
+          params.executionId,
+          decision.failureCode,
+        ]);
+        await this.failRun(manager, params, { code: decision.failureCode, message: decision.explanation });
+        return true;
+      }
+      decisionId = decision.id;
+    }
+
     const attemptId = randomUUID();
     await manager.query(
-      `INSERT INTO app.task_attempts (id, execution_id, input_upload_id, input_delimiter) VALUES ($1, $2, $3, $4)`,
-      [attemptId, executionId, uploadId, delimiter],
+      `INSERT INTO app.task_attempts (id, execution_id, input_upload_id, input_delimiter, selection_decision_id)
+       VALUES ($1, $2, $3, $4, $5)`,
+      [attemptId, params.executionId, params.upload.id, params.delimiter, decisionId],
     );
     await manager.query('INSERT INTO app.run_outbox (attempt_id) VALUES ($1)', [attemptId]);
+    return false;
   }
 
   private async lockClaim(manager: EntityManager, attempt: ClaimedAttempt): Promise<boolean> {

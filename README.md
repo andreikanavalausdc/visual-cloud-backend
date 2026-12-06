@@ -207,15 +207,38 @@ Runs can accept requests while the adapter is unavailable. It retries pending de
 If the adapter permanently rejects a job, the run snapshot shows a terminal failure with a safe error code and message.
 Workflows accepts a JSON request up to 256 KiB. The local adapter allows 257 KiB for one block and its dispatch envelope.
 
-| Route                                                           | Expected behavior                                                                                                                                                                                                                                                  |
-| --------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `POST /api/v1/runs`                                             | Accepts `{workflow_version_id, input_upload_id, priority, request_key}` with the session cookie and matching `Origin`. Returns `201` for a new run, `200` with the same run ID for a matching replay, or `409 REQUEST_KEY_CONFLICT` for changed input or priority. |
-| `GET /api/v1/workflow-versions/:id/runs/by-request/:requestKey` | Restores an accepted run by request key within the session owner's workflow version.                                                                                                                                                                               |
-| `GET /api/v1/runs/:id`                                          | Returns a consistent snapshot with its revision, the saved graph, block statuses, and registered file references.                                                                                                                                                  |
+| Route                                                           | Expected behavior                                                                                                                                                                                                                            |
+| --------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `POST /api/v1/workflow-versions/:id/forecasts`                  | Accepts `{input_upload_id}` and returns three time and cost estimates with evidence levels and launch availability.                                                                                                                          |
+| `POST /api/v1/runs`                                             | Accepts `{workflow_version_id, input_upload_id, priority, request_key, forecast_id}`. Returns `201` for a new run, `200` for an identical replay, or `409 REQUEST_KEY_CONFLICT` if the request key is reused with changed launch parameters. |
+| `GET /api/v1/workflow-versions/:id/runs/by-request/:requestKey` | Restores an accepted run by request key within the session owner's workflow version.                                                                                                                                                         |
+| `GET /api/v1/runs/:id`                                          | Returns a consistent snapshot with its revision, the saved graph, block statuses, and registered file references.                                                                                                                            |
+| `GET /api/v1/runs/:runId/nodes/:nodeId`                         | Returns decisions, candidate configurations, the selected candidate, and actual attempts for the block.                                                                                                                                      |
 
-The local adapter executes one CSV block at a time for each run. Runs saves the requested priority and accepts the
-optional placeholder `"forecast_id": "local"`. Runtime, policy, and cost are determined by the later selection step.
-The snapshot includes output metadata. Uploads serves the file bytes to the executor through its private API.
+Both POST routes require a session cookie and matching `Origin`. A forecast lasts 10 minutes and applies to its owner,
+published workflow version, input upload, and active selection profile. A new run with an expired or mismatched forecast
+returns `409 FORECAST_STALE`. An accepted request remains replayable after expiry. Earlier local clients can still omit
+`forecast_id` or send `"local"`. Those requests select runtimes under the active profile.
+
+Runs pins the selection profile at launch. Selection stores the decision, candidates, and policy and tariff versions
+before queuing each attempt. PostgreSQL protects the recorded decision and its candidates from changes and deletion.
+The first block uses the uploaded file and later blocks use the actual previous output.
+When no runtime is eligible, the block records the exclusions and the run fails with `NO_ELIGIBLE_RUNTIME`. The current
+executor is the loopback adapter. The recorded runtime configuration is the selection result for use by AWS dispatch.
+
+Profile v1 uses synthetic USD rates and a size-based duration model. The total includes modeled block processing,
+per-runtime wait and preparation time, and workflow overhead. The preview starts with the uploaded size. After an
+operation that can change the size, it can show a conditional estimate at a size within the runtime limits. The
+decision before dispatch uses the actual output of the previous operation.
+The estimated cost includes compute, dispatch charges, and one workflow overhead charge. The response exposes the
+accounting scope and reports `LIMITED` with approximate figures when comparable data are sparse. Profile v1 tries
+Worker, Lambda, then Fargate as the configured fallback order, after applying operation, input size, and timeout limits.
+
+With enough comparable observations for each eligible configuration, Fastest compares estimated end-to-end time,
+Cheapest compares cost, and Balanced adds weighted time and cost ratios. The v1 weights are equal. The denominators
+are the fastest time and the lowest positive cost. Comparable observations match the operation version, runtime
+configuration, and input size band. A new profile is installed through a migration with new IDs and versions for any
+changed policy, tariffs, or runtime configurations. Existing runs continue to use their pinned profile.
 
 The local example shares Auth's browser origin at port 3000. In development, sign in through Auth on the configured
 hostname, then use **Try it out** from the Runs Swagger UI on the same hostname at port 3004. In production, the

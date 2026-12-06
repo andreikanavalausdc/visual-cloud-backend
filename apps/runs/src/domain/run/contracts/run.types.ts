@@ -66,6 +66,7 @@ export interface RunRequestParams {
 export interface CreateRunInput extends RunRequestParams {
   inputUploadId: string;
   priority: z.infer<typeof runPriority>;
+  forecastId?: string;
 }
 
 export interface RunParams {
@@ -90,12 +91,14 @@ export const acceptedRun = z.object({
   workflowVersionId: z.uuid(),
   inputUploadId: z.uuid(),
   priority: runPriority,
+  forecastId: z.uuid().nullable(),
   acceptedAt: z.date(),
 });
 export type AcceptedRun = z.infer<typeof acceptedRun>;
 
 export const storedRunSnapshot = acceptedRun.extend({
   revision: z.int().nonnegative(),
+  policyVersionId: z.uuid().nullable(),
   startedAt: z.date().nullable(),
   finishedAt: z.date().nullable(),
   errorCode: z.string().nullable(),

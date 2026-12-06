@@ -15,8 +15,13 @@ import { z } from 'zod';
 
 import runsApp from '../apps/runs/src/app.module.js';
 import runsDatabase from '../apps/runs/src/configs/runs-data-source.js';
+import originalRunsMigration from '../apps/runs/src/database/migrations/1796515200003-create-runs.js';
+import originalSelectionMigration from '../apps/runs/src/database/migrations/1796515200004-add-runtime-selection.js';
 import runTypes from '../apps/runs/src/domain/run/contracts/run.types.js';
 import runsRepository from '../apps/runs/src/domain/run/repositories/runs.repository.js';
+import selectionRepository from '../apps/runs/src/domain/selection/repositories/selection.repository.js';
+import runtimePredictor from '../apps/runs/src/domain/selection/services/runtime-predictor.js';
+import selectionService from '../apps/runs/src/domain/selection/services/selection.service.js';
 import uploadsApp from '../apps/uploads/src/app.module.js';
 import uploadsDatabase from '../apps/uploads/src/configs/uploads-data-source.js';
 import workflowsApp from '../apps/workflows/src/app.module.js';
@@ -26,10 +31,61 @@ import databaseConfig from '../libs/shared/src/configs/database.config.js';
 const { uploadSnapshot } = runTypes;
 const acceptedRun = z.object({ run_id: z.uuid(), workflow_version_id: z.uuid() });
 const fileReference = z.object({ upload: z.object({ id: z.uuid() }), source_attempt_id: z.uuid() });
+const forecastSet = z.object({
+  id: z.uuid(),
+  policy_version_id: z.uuid(),
+  cost_model_id: z.uuid(),
+  alternatives: z
+    .object({
+      priority: z.string(),
+      predicted_ms: z.int().positive().nullable(),
+      predicted_cost: z
+        .string()
+        .regex(/^\d+\.\d{9}$/)
+        .nullable(),
+      evidence_level: z.string(),
+      uncertainty_note: z.string().nullable(),
+      launch_allowed: z.boolean(),
+      blocking_reason: z.string().nullable(),
+    })
+    .array(),
+});
+const nodeDetail = z.object({
+  execution_id: z.uuid(),
+  status: z.string(),
+  status_reason: z.string().nullable(),
+  decisions: z
+    .object({
+      id: z.uuid(),
+      input_upload_id: z.uuid(),
+      policy_version: z.object({ id: z.uuid(), version: z.int() }),
+      selected_candidate_id: z.uuid().nullable(),
+      is_fallback: z.boolean(),
+      candidates: z
+        .object({
+          id: z.uuid(),
+          runtime_configuration: z.object({ environment: z.string() }),
+          cost_model: z.object({ id: z.uuid(), version: z.int() }),
+          eligible: z.boolean(),
+          exclusion_reason: z.string().nullable(),
+        })
+        .array(),
+    })
+    .array(),
+  attempts: z
+    .object({
+      id: z.uuid(),
+      selection_decision_id: z.uuid().nullable(),
+      input: z.object({ id: z.uuid() }),
+      output: z.object({ id: z.uuid() }).nullable(),
+    })
+    .array(),
+});
 const snapshot = z.object({
   revision: z.int(),
   run: z.object({
     status: z.string(),
+    policy_version_id: z.uuid().nullable(),
     error_code: z.string().nullable(),
     safe_error_message: z.string().nullable(),
     started_at: z.iso.datetime().nullable(),
@@ -64,7 +120,7 @@ async function listen(server: LoopbackServer): Promise<string> {
 }
 
 await test(
-  'BE-06 local Runs over HTTP, PostgreSQL, Uploads and the shared executor',
+  'Local Runs and Selection over HTTP, PostgreSQL, Uploads and the shared executor',
   { timeout: 60_000 },
   async (t) => {
     const base = databaseConfig.databaseEnvironment.parse(process.env);
@@ -84,14 +140,14 @@ await test(
       await Promise.all([admin.destroy(), rm(storageDir, { recursive: true, force: true })]);
     });
 
-    async function provision(factory: (config: typeof base) => DataSource) {
+    async function provision(factory: (config: typeof base) => DataSource, migrationCount = 1) {
       const name = 'be06_' + randomBytes(6).toString('hex');
       await admin.query('CREATE DATABASE ' + name);
       databases.push(name);
       const config = { ...base, DB_DATABASE: name };
       const source = await factory(config).initialize();
       sources.push(source);
-      assert.equal((await source.runMigrations()).length, 1);
+      assert.equal((await source.runMigrations()).length, migrationCount);
       assert.equal((await source.runMigrations()).length, 0);
       return { source, config };
     }
@@ -203,7 +259,7 @@ await test(
     servers.push(forward);
     const LOCAL_EXECUTOR_ORIGIN = await listen(forward);
 
-    const runs = await provision(runsDatabase.runsDataSource);
+    const runs = await provision(runsDatabase.runsDataSource, 3);
     const settings = {
       ...runs.config,
       AUTH_ORIGIN,
@@ -231,6 +287,12 @@ await test(
       });
     const read = (path: string, session = cookie) =>
       fetch(http.origin + '/api/v1/' + path, { headers: { Cookie: session } });
+    const preview = (versionId: string, uploadId: string, session = cookie) =>
+      fetch(http.origin + '/api/v1/workflow-versions/' + versionId + '/forecasts', {
+        method: 'POST',
+        headers: { ...headers, Cookie: session },
+        body: JSON.stringify({ input_upload_id: uploadId }),
+      });
 
     const catalog = await json(
       await fetch(WORKFLOWS_ORIGIN + '/api/v1/operations', { headers }),
@@ -292,17 +354,40 @@ await test(
       });
       return (await json(response, 201, z.object({ id: z.uuid() }))).id;
     }
+    const inputId = await upload('item,price\nA,5\nB,15\nC,25\n');
+    const safeError = z.object({ error: z.object({ code: z.string() }) });
+    assert.equal(
+      (await json(await preview(version.version.id, inputId, otherCookie), 404, safeError)).error.code,
+      'RESOURCE_UNAVAILABLE',
+    );
+    const forecast = await json(await preview(version.version.id, inputId), 201, forecastSet);
+    assert.deepEqual(
+      forecast.alternatives.map((item) => item.priority),
+      ['BALANCED', 'FASTEST', 'CHEAPEST'],
+    );
+    for (const alternative of forecast.alternatives) {
+      assert.equal(alternative.launch_allowed, true);
+      assert.equal(alternative.evidence_level, 'LIMITED');
+      assert.ok(alternative.predicted_ms && alternative.predicted_cost);
+      assert.match(alternative.uncertainty_note ?? '', /Insufficient comparable observations/);
+    }
     const original = {
       request_key: randomUUID(),
       workflow_version_id: version.version.id,
-      input_upload_id: await upload('item,price\nA,5\nB,15\nC,25\n'),
+      input_upload_id: inputId,
       priority: 'BALANCED',
+      forecast_id: forecast.id,
     };
     const responses = (await Promise.all([submit(original), submit(original)])).sort((a, b) => b.status - a.status);
     const [created, replay] = responses;
     assert.ok(created && replay);
     const first = await json(created, 201, acceptedRun);
     assert.equal((await json(replay, 200, acceptedRun)).run_id, first.run_id);
+    await runs.source.query('UPDATE app.workflow_forecasts SET expires_at = NOW() WHERE id = $1', [forecast.id]);
+    assert.equal(
+      (await json(await submit({ ...original, request_key: randomUUID() }), 409, safeError)).error.code,
+      'FORECAST_STALE',
+    );
 
     const lostAttemptId = await Promise.race([
       lostResponse,
@@ -321,6 +406,7 @@ await test(
     assert.ok(readinessMs < 60_000);
     t.diagnostic('Runs API responded ' + readinessMs + ' ms after restart began');
     assert.equal(restartSnapshot.run.status, 'RUNNING');
+    assert.equal(restartSnapshot.run.policy_version_id, forecast.policy_version_id);
     assert.equal(restartSnapshot.nodes[0]?.retry?.scheduled, true);
     assert.equal((await json(await submit(original), 200, acceptedRun)).run_id, first.run_id);
     assert.equal(
@@ -334,14 +420,52 @@ await test(
       first.run_id,
     );
 
-    const safeError = z.object({ error: z.object({ code: z.string() }) });
-    await t.test('Runs Swagger documents and enforces the Origin policy', async () => {
+    await t.test('Runs Swagger documents Selection responses and enforces the Origin policy', async () => {
+      const alternativeSchema = z.object({
+        properties: z.object({
+          priority: z.object({ enum: z.string().array() }),
+          predicted_cost: z.object({ type: z.literal('string'), nullable: z.literal(true) }),
+        }),
+      });
+      const forecastSchema = z.object({
+        required: z.string().array(),
+        properties: z.object({
+          alternatives: z.object({
+            type: z.literal('array'),
+            minItems: z.literal(3),
+            maxItems: z.literal(3),
+            items: alternativeSchema,
+          }),
+        }),
+      });
+      const nodeSchema = z.object({
+        required: z.string().array(),
+        properties: z.object({
+          decisions: z.object({
+            items: z.object({ properties: z.object({ candidates: z.object({ type: z.literal('array') }) }) }),
+          }),
+          attempts: z.object({
+            items: z.object({
+              properties: z.object({ output: z.object({ type: z.literal('object'), nullable: z.literal(true) }) }),
+            }),
+          }),
+        }),
+      });
+      function jsonResponse<T>(schema: z.ZodType<T>) {
+        return z.object({ content: z.object({ 'application/json': z.object({ schema }) }) });
+      }
       const swagger = await json(
         await fetch(http.origin + '/swagger/json'),
         200,
         z.object({
           paths: z.object({
             '/api/v1/runs': z.object({ post: z.object({ responses: z.record(z.string(), z.unknown()) }) }),
+            '/api/v1/workflow-versions/{id}/forecasts': z.object({
+              post: z.object({ responses: z.object({ '201': jsonResponse(forecastSchema) }) }),
+            }),
+            '/api/v1/runs/{runId}/nodes/{nodeId}': z.object({
+              get: z.object({ responses: z.object({ '200': jsonResponse(nodeSchema) }) }),
+            }),
           }),
         }),
       );
@@ -354,9 +478,22 @@ await test(
         '404',
         '409',
         '413',
+        '422',
         '500',
         '503',
       ]);
+      const forecastResponse =
+        swagger.paths['/api/v1/workflow-versions/{id}/forecasts'].post.responses['201'].content['application/json']
+          .schema;
+      assert.deepEqual(forecastResponse.properties.alternatives.items.properties.priority.enum, [
+        'BALANCED',
+        'FASTEST',
+        'CHEAPEST',
+      ]);
+      assert.ok(forecastResponse.required.includes('alternatives'));
+      const nodeResponse =
+        swagger.paths['/api/v1/runs/{runId}/nodes/{nodeId}'].get.responses['200'].content['application/json'].schema;
+      assert.ok(nodeResponse.required.includes('decisions') && nodeResponse.required.includes('attempts'));
       assert.equal((await json(await submit(original, http.origin), 200, acceptedRun)).run_id, first.run_id);
       assert.equal(
         (await json(await submit(original, 'http://127.0.0.1:3801'), 403, safeError)).error.code,
@@ -437,14 +574,24 @@ await test(
     assert.equal(await outputBytes(success), 'item,amount\nB,15\nC,25\n');
 
     const empty = await json(
-      await submit({ ...original, request_key: randomUUID(), input_upload_id: await upload('item,price\nA,5\n') }),
+      await submit({
+        ...original,
+        request_key: randomUUID(),
+        forecast_id: undefined,
+        input_upload_id: await upload('item,price\nA,5\n'),
+      }),
       201,
       acceptedRun,
     );
     assert.equal(await outputBytes(await completed(empty.run_id)), 'item,amount\n');
 
     const badInput = await json(
-      await submit({ ...original, request_key: randomUUID(), input_upload_id: await upload('item,total\nA,5\n') }),
+      await submit({
+        ...original,
+        request_key: randomUUID(),
+        forecast_id: undefined,
+        input_upload_id: await upload('item,total\nA,5\n'),
+      }),
       201,
       acceptedRun,
     );
@@ -477,6 +624,7 @@ await test(
       const run = await json(
         await submit({
           ...original,
+          forecast_id: undefined,
           request_key: randomUUID(),
           workflow_version_id: large.version.id,
           input_upload_id: await upload(csv),
@@ -498,7 +646,11 @@ await test(
         rejectDispatchWith = status;
         try {
           const before = dispatched.length;
-          const run = await json(await submit({ ...original, request_key: randomUUID() }), 201, acceptedRun);
+          const run = await json(
+            await submit({ ...original, request_key: randomUUID(), forecast_id: undefined }),
+            201,
+            acceptedRun,
+          );
           const result = await completed(run.run_id);
           assert.equal(result.run.status, 'FAILED');
           assert.equal(result.run.error_code, code);
@@ -517,7 +669,9 @@ await test(
 
     await http.app.close();
     apps.delete(http.app);
-    const repository = new runsRepository.RunsRepository(runs.source);
+    const decisions = new selectionRepository.SelectionRepository();
+    const selection = new selectionService.SelectionService(runs.source, decisions);
+    const repository = new runsRepository.RunsRepository(runs.source, selection);
     const [exportNode] = newer.graph.nodes;
     assert.ok(exportNode);
     const saved = await repository.create(
@@ -569,5 +723,387 @@ await test(
     await repository.retryAttempt(renewed);
     http = await startRuns();
     assert.equal(await outputBytes(await completed(saved.run.id)), 'item;price\nA;5\nB;15\nC;25\n');
+
+    await t.test('block decisions retain exact input, versioned candidates and replay identity', async () => {
+      const validate = version.graph.nodes.find((item) => item.title === 'validate');
+      const filter = version.graph.nodes.find((item) => item.title === 'filter');
+      assert.ok(validate && filter);
+      const nodePath = (id: string) => 'runs/' + first.run_id + '/nodes/' + id;
+      const validateResult = await json(await read(nodePath(validate.id)), 200, nodeDetail);
+      const filterResult = await json(await read(nodePath(filter.id)), 200, nodeDetail);
+      assert.equal((await read(nodePath(validate.id), otherCookie)).status, 404);
+      const [decision] = validateResult.decisions;
+      const [attempt] = validateResult.attempts;
+      assert.ok(decision && attempt && attempt.output);
+      assert.equal(attempt.selection_decision_id, decision.id);
+      assert.equal(decision.input_upload_id, inputId);
+      assert.equal(decision.policy_version.id, forecast.policy_version_id);
+      assert.equal(decision.is_fallback, true);
+      assert.equal(decision.candidates.length, 3);
+      assert.equal(
+        decision.candidates.find((item) => item.id === decision.selected_candidate_id)?.runtime_configuration
+          .environment,
+        'WORKER',
+      );
+      assert.ok(decision.candidates.every((item) => item.cost_model.id === forecast.cost_model_id));
+      assert.equal(filterResult.decisions[0]?.input_upload_id, attempt.output.id);
+
+      const profile = await runs.source.transaction((manager) => decisions.findActiveProfile(manager));
+      const storedRun = await repository.getSnapshot({ ownerId, id: first.run_id });
+      assert.ok(profile && storedRun);
+      const command = {
+        executionId: validateResult.execution_id,
+        attempt: 1,
+        input: storedRun.run.input,
+        operation: runTypes.operation.parse({ code: 'validate', version: 1, parameters: validate.parameters }),
+        priority: storedRun.run.priority,
+        profileId: profile.id,
+      };
+      const results = await Promise.all([
+        runs.source.transaction((manager) => selection.selectRuntime(manager, command)),
+        runs.source.transaction((manager) => selection.selectRuntime(manager, command)),
+      ]);
+      assert.deepEqual(results[0], results[1]);
+      assert.equal(results[0].id, decision.id);
+      await assert.rejects(
+        runs.source.query(
+          "UPDATE app.selection_decisions SET decision = JSONB_SET(decision, '{explanation}', TO_JSONB($2::text)) WHERE id = $1",
+          [decision.id, 'Changed after dispatch'],
+        ),
+        { code: '55000' },
+      );
+      await assert.rejects(
+        runs.source.query(
+          "UPDATE app.selection_decisions SET decision = JSONB_SET(decision, '{candidates}', '[]'::jsonb) WHERE id = $1",
+          [decision.id],
+        ),
+        { code: '55000' },
+      );
+      const replayed = await runs.source.transaction((manager) => selection.selectRuntime(manager, command));
+      assert.deepEqual(replayed, results[0]);
+    });
+
+    await t.test('comparable observations rank priorities and runtime limits exclude configurations', async () => {
+      const profile = await runs.source.transaction((manager) => decisions.findActiveProfile(manager));
+      assert.ok(profile);
+      const operation = runTypes.operation.parse({ code: 'validate', version: 1, parameters: {} });
+      const runtimes = profile.definition.runtimes.map((runtime) => ({
+        ...runtime,
+        cpuSecondNano: 0,
+        memoryGibSecondNano: 0,
+        requestNano: { WORKER: 25, LAMBDA: 100, FARGATE: 10 }[runtime.environment],
+      }));
+      const observations = runtimes.map((runtime) => ({
+        id: randomUUID(),
+        configurationId: runtime.id,
+        operation,
+        minBytes: 1,
+        maxBytes: 100,
+        sampleCount: profile.definition.policy.minimumSamples,
+        medianProcessingMs: 20,
+        medianEndToEndMs: { WORKER: 60, LAMBDA: 25, FARGATE: 200 }[runtime.environment],
+      }));
+      const definition = { ...profile.definition, runtimes, observations };
+      for (const [priority, expected] of [
+        ['FASTEST', 'LAMBDA'],
+        ['CHEAPEST', 'FARGATE'],
+        ['BALANCED', 'WORKER'],
+      ]) {
+        const result = runtimePredictor.predictRuntime({
+          definition,
+          operation,
+          inputBytes: 50,
+          priority: runTypes.runPriority.parse(priority),
+        });
+        assert.equal(result.isFallback, false);
+        assert.equal(result.selected?.runtimeConfiguration.environment, expected);
+        assert.equal(result.selected?.evidenceLevel, 'MEASURED');
+        assert.ok(result.selected?.observationId);
+      }
+
+      const constrained = runtimePredictor.predictRuntime({
+        definition: {
+          ...definition,
+          runtimes: runtimes.map((runtime) => ({
+            ...runtime,
+            maxInputBytes: runtime.environment === 'WORKER' ? 49 : runtime.maxInputBytes,
+            timeoutMs: runtime.environment === 'LAMBDA' ? 19 : runtime.timeoutMs,
+          })),
+        },
+        operation,
+        inputBytes: 50,
+        priority: 'FASTEST',
+      });
+      assert.equal(constrained.selected?.runtimeConfiguration.environment, 'FARGATE');
+      assert.equal(
+        constrained.estimates.find((item) => item.runtimeConfiguration.environment === 'WORKER')?.exclusionReason,
+        'INPUT_TOO_LARGE',
+      );
+      assert.equal(
+        constrained.estimates.find((item) => item.runtimeConfiguration.environment === 'LAMBDA')?.exclusionReason,
+        'TIMEOUT_EXCEEDED',
+      );
+    });
+
+    await t.test('blocked previews and ineligible blocks never create an attempt for that block', async () => {
+      const baseline = await runs.source.transaction((manager) => decisions.findActiveProfile(manager));
+      assert.ok(baseline);
+      const beforeSwitch = await json(await preview(version.version.id, inputId), 201, forecastSet);
+      const limitedProfile = randomUUID();
+      const definition = {
+        ...baseline.definition,
+        policy: { ...baseline.definition.policy, id: randomUUID(), version: 2 },
+        runtimes: baseline.definition.runtimes.map((runtime) => ({
+          ...runtime,
+          id: randomUUID(),
+          version: 2,
+          maxInputBytes: 16,
+        })),
+      };
+      await runs.source.transaction(async (manager) => {
+        await manager.query('UPDATE app.selection_profiles SET is_active = false WHERE id = $1', [baseline.id]);
+        await manager.query('INSERT INTO app.selection_profiles VALUES ($1, $2, true)', [limitedProfile, definition]);
+      });
+      assert.equal(
+        (
+          await json(
+            await submit({ ...original, request_key: randomUUID(), forecast_id: beforeSwitch.id }),
+            409,
+            safeError,
+          )
+        ).error.code,
+        'FORECAST_STALE',
+      );
+      const blocked = await json(await preview(version.version.id, inputId), 201, forecastSet);
+      assert.ok(
+        blocked.alternatives.every((item) => !item.launch_allowed && item.blocking_reason === 'NO_ELIGIBLE_RUNTIME'),
+      );
+      assert.equal(
+        (await json(await submit({ ...original, request_key: randomUUID(), forecast_id: blocked.id }), 422, safeError))
+          .error.code,
+        'NO_ELIGIBLE_RUNTIME',
+      );
+      const growing = await json(
+        await fetch(WORKFLOWS_ORIGIN + '/api/v1/workflows', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            request_key: randomUUID(),
+            name: 'Expand header',
+            graph: {
+              nodes: [
+                node('transform', { source: 'x', target: 'expanded_column_name' }),
+                node('export', { delimiter: ',' }),
+              ],
+              edges: [{ source_client_id: 'transform', target_client_id: 'export' }],
+            },
+          }),
+        }),
+        201,
+        published,
+      );
+      const smallInputId = await upload('x\n1\n');
+      const initialEstimate = await json(await preview(growing.version.id, smallInputId), 201, forecastSet);
+      assert.ok(initialEstimate.alternatives.every((item) => item.launch_allowed));
+      const before = dispatched.length;
+      const request = {
+        workflow_version_id: growing.version.id,
+        input_upload_id: smallInputId,
+        forecast_id: initialEstimate.id,
+        priority: original.priority,
+        request_key: randomUUID(),
+      };
+      const run = await json(await submit(request), 201, acceptedRun);
+      const final = await completed(run.run_id);
+      assert.equal(final.run.status, 'FAILED');
+      assert.equal(final.run.error_code, 'NO_ELIGIBLE_RUNTIME');
+      assert.equal(dispatched.length, before + 1);
+      const exportNode = growing.graph.nodes.find((item) => item.title === 'export');
+      assert.ok(exportNode);
+      const result = await json(await read('runs/' + run.run_id + '/nodes/' + exportNode.id), 200, nodeDetail);
+      assert.equal(result.status, 'FAILED');
+      assert.equal(result.status_reason, 'NO_ELIGIBLE_RUNTIME');
+      assert.deepEqual(result.attempts, []);
+      assert.equal(result.decisions.length, 1);
+      assert.equal(result.decisions[0]?.input_upload_id, final.intermediate_files[0]?.upload.id);
+      assert.equal(result.decisions[0]?.selected_candidate_id, null);
+      assert.ok(
+        result.decisions[0]?.candidates.every((item) => !item.eligible && item.exclusion_reason === 'INPUT_TOO_LARGE'),
+      );
+      await assert.rejects(
+        runs.source.query('DELETE FROM app.selection_decisions WHERE execution_id = $1', [result.execution_id]),
+        { code: '55000' },
+      );
+    });
+
+    await t.test('a forecast can launch Filter → Export when only the filtered CSV fits Export', async () => {
+      const active = await runs.source.transaction((manager) => decisions.findActiveProfile(manager));
+      assert.ok(active);
+      const definition = {
+        ...active.definition,
+        policy: { ...active.definition.policy, id: randomUUID(), version: 3 },
+        runtimes: active.definition.runtimes.map((runtime) => ({
+          ...runtime,
+          id: randomUUID(),
+          version: 3,
+          maxInputBytes: runtime.environment === 'WORKER' ? 32 : 16,
+          operations: runtime.operations.filter((item) =>
+            runtime.environment === 'WORKER' ? item.code === 'filter' : item.code === 'export',
+          ),
+        })),
+      };
+      await runs.source.transaction(async (manager) => {
+        await manager.query('UPDATE app.selection_profiles SET is_active = false WHERE id = $1', [active.id]);
+        await manager.query('INSERT INTO app.selection_profiles VALUES ($1, $2, true)', [randomUUID(), definition]);
+      });
+      const shrinking = await json(
+        await fetch(WORKFLOWS_ORIGIN + '/api/v1/workflows', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            request_key: randomUUID(),
+            name: 'Filter before export',
+            graph: {
+              nodes: [
+                node('filter', { column: 'price', operator: 'GT', value: 100 }),
+                node('export', { delimiter: ',' }),
+              ],
+              edges: [{ source_client_id: 'filter', target_client_id: 'export' }],
+            },
+          }),
+        }),
+        201,
+        published,
+      );
+      const csv = 'item,price\nAAAA,10\nBBBB,20\n';
+      assert.equal(Buffer.byteLength(csv), 27);
+      const uploadId = await upload(csv);
+      const forecast = await json(await preview(shrinking.version.id, uploadId), 201, forecastSet);
+      for (const alternative of forecast.alternatives) {
+        assert.equal(alternative.launch_allowed, true);
+        assert.equal(alternative.evidence_level, 'LIMITED');
+        assert.ok(alternative.predicted_ms && alternative.predicted_cost);
+        assert.match(alternative.uncertainty_note ?? '', /assumes an input size within runtime limits/);
+      }
+      const accepted = await json(
+        await submit({
+          workflow_version_id: shrinking.version.id,
+          input_upload_id: uploadId,
+          forecast_id: forecast.id,
+          priority: 'BALANCED',
+          request_key: randomUUID(),
+        }),
+        201,
+        acceptedRun,
+      );
+      const final = await completed(accepted.run_id);
+      assert.equal(final.run.status, 'SUCCEEDED');
+      const output = await outputBytes(final);
+      assert.equal(output, 'item,price\n');
+      assert.equal(Buffer.byteLength(output), 11);
+      const exportNode = shrinking.graph.nodes.find((item) => item.title === 'export');
+      assert.ok(exportNode);
+      const details = await json(await read('runs/' + accepted.run_id + '/nodes/' + exportNode.id), 200, nodeDetail);
+      assert.equal(details.attempts[0]?.input.id, final.intermediate_files[0]?.upload.id);
+      assert.equal(details.decisions[0]?.input_upload_id, details.attempts[0]?.input.id);
+    });
+
+    await t.test('the Selection migration preserves BE-06 runs and attempts', async () => {
+      const { source: legacy, config } = await provision((settings) =>
+        runsDatabase
+          .runsDataSource(settings)
+          .setOptions({ migrations: [originalRunsMigration.CreateRuns1796515200003] }),
+      );
+      const runId = randomUUID();
+      const executionId = randomUUID();
+      const attemptId = randomUUID();
+      const old = await repository.getSnapshot({ ownerId, id: saved.run.id });
+      assert.ok(old);
+      await legacy.query(
+        `INSERT INTO app.runs
+         (id, owner_id, workflow_version_id, input_upload_id, request_key, priority, workflow_snapshot, input_snapshot)
+         VALUES ($1, $2, $3, $4, $5, 'BALANCED', $6, $7)`,
+        [
+          runId,
+          ownerId,
+          old.run.workflowVersionId,
+          old.run.inputUploadId,
+          randomUUID(),
+          old.run.workflow,
+          old.run.input,
+        ],
+      );
+      await legacy.query(
+        'INSERT INTO app.node_executions (id, run_id, node_id, position, operation) VALUES ($1, $2, $3, 0, $4)',
+        [executionId, runId, exportNode.id, { code: 'export', version: 1, parameters: { delimiter: ';' } }],
+      );
+      await legacy.query(
+        "INSERT INTO app.task_attempts (id, execution_id, input_upload_id, input_delimiter) VALUES ($1, $2, $3, ',')",
+        [attemptId, executionId, old.run.inputUploadId],
+      );
+      const previous = await runsDatabase
+        .runsDataSource(config)
+        .setOptions({
+          migrations: [
+            originalRunsMigration.CreateRuns1796515200003,
+            originalSelectionMigration.AddRuntimeSelection1796515200004,
+          ],
+        })
+        .initialize();
+      sources.push(previous);
+      assert.equal((await previous.runMigrations()).length, 1);
+      const profile = await previous.transaction((manager) => decisions.findActiveProfile(manager));
+      assert.ok(profile);
+      const previousSelection = new selectionService.SelectionService(previous, decisions);
+      const stored = await previous.transaction((manager) =>
+        previousSelection.selectRuntime(manager, {
+          executionId,
+          attempt: 1,
+          input: old.run.input,
+          operation: runTypes.operation.parse({ code: 'export', version: 1, parameters: { delimiter: ';' } }),
+          priority: 'BALANCED',
+          profileId: profile.id,
+        }),
+      );
+      await previous.query('UPDATE app.task_attempts SET selection_decision_id = $2 WHERE id = $1', [
+        attemptId,
+        stored.id,
+      ]);
+      const previousBlocked = await previousSelection.forecast({
+        ownerId,
+        workflowVersionId: old.run.workflowVersionId,
+        input: { ...old.run.input, size_bytes: 10 * 1024 * 1024 + 1 },
+        steps: [
+          {
+            nodeId: exportNode.id,
+            operation: runTypes.operation.parse({ code: 'export', version: 1, parameters: {} }),
+          },
+        ],
+      });
+      assert.ok(previousBlocked.alternatives.every((alternative) => !alternative.launchAllowed));
+      const upgraded = await runsDatabase.runsDataSource(config).initialize();
+      sources.push(upgraded);
+      assert.equal((await upgraded.runMigrations()).length, 1);
+      assert.equal((await upgraded.runMigrations()).length, 0);
+      const upgradedRepository = new runsRepository.RunsRepository(
+        upgraded,
+        new selectionService.SelectionService(upgraded, decisions),
+      );
+      assert.equal((await upgradedRepository.getSnapshot({ ownerId, id: runId }))?.run.policyVersionId, null);
+      const node = await upgradedRepository.findNode({ ownerId, runId, nodeId: exportNode.id });
+      assert.ok(node?.attempt);
+      assert.equal(node.attempt.id, attemptId);
+      assert.equal(node.attempt.selectionDecisionId, stored.id);
+      assert.deepEqual(node.decisions, [stored]);
+      const validity: unknown = await upgraded.query(
+        'SELECT expires_at <= clock_timestamp() AS expired FROM app.workflow_forecasts WHERE id = $1',
+        [previousBlocked.id],
+      );
+      assert.deepEqual(validity, [{ expired: true }]);
+      await assert.rejects(
+        upgraded.query('UPDATE app.selection_decisions SET attempt = 2 WHERE id = $1', [stored.id]),
+        { code: '55000' },
+      );
+    });
   },
 );

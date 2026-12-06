@@ -1,6 +1,8 @@
 import { Injectable } from '@nestjs/common';
 
 import { RunClients } from '../../../modules/run-clients/services/run-clients.service';
+import type { ForecastSet } from '../../selection/contracts/selection.types';
+import { SelectionService } from '../../selection/services/selection.service';
 import type {
   AcceptedRun,
   CreateRunInput,
@@ -11,11 +13,16 @@ import type {
   RunSnapshot,
   SessionCredentials,
 } from '../contracts/run.types';
+import type { RunNode, RunNodeParams } from '../contracts/run-node.types';
 import { RunRequestKeyConflictError, RunUnavailableError } from '../exceptions/run.error';
 import { RunsRepository } from '../repositories/runs.repository';
 
 function matchRequest(run: AcceptedRun, input: CreateRunInput): void {
-  if (run.inputUploadId !== input.inputUploadId || run.priority !== input.priority) {
+  if (
+    run.inputUploadId !== input.inputUploadId ||
+    run.priority !== input.priority ||
+    run.forecastId !== (input.forecastId ?? null)
+  ) {
     throw new RunRequestKeyConflictError();
   }
 }
@@ -58,7 +65,24 @@ export class RunsService {
   constructor(
     private readonly repository: RunsRepository,
     private readonly clients: RunClients,
+    private readonly selection: SelectionService,
   ) {}
+
+  async forecast(
+    params: Pick<CreateRunInput, 'ownerId' | 'workflowVersionId' | 'inputUploadId'>,
+    session: SessionCredentials,
+  ): Promise<ForecastSet> {
+    const [workflow, upload] = await Promise.all([
+      this.clients.readWorkflow(params.workflowVersionId, session),
+      this.clients.readRunInput(params),
+    ]);
+    return this.selection.forecast({
+      ownerId: params.ownerId,
+      workflowVersionId: params.workflowVersionId,
+      input: upload,
+      steps: executionOrder(workflow),
+    });
+  }
 
   async create(input: CreateRunInput, session: SessionCredentials): Promise<{ run: AcceptedRun; created: boolean }> {
     const recorded = await this.repository.findByRequest(input);
@@ -94,5 +118,13 @@ export class RunsService {
       throw new RunUnavailableError();
     }
     return snapshot;
+  }
+
+  async getNode(params: RunNodeParams): Promise<RunNode> {
+    const node = await this.repository.findNode(params);
+    if (!node) {
+      throw new RunUnavailableError();
+    }
+    return node;
   }
 }
