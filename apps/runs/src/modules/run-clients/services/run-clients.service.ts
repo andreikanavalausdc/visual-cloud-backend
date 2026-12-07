@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { RequestError } from '../../../../../../libs/bootstrap/src/http';
 import type { RunsEnvironment } from '../../../configs/schema.config';
 import { RUNS_SETTINGS } from '../../../configs/schema.config';
+import type { DispatchableAttempt } from '../../../domain/run/contracts/attempt-dispatch.types';
 import type {
   ClaimedAttempt,
   CompletedAttempt,
@@ -13,6 +14,8 @@ import type {
 } from '../../../domain/run/contracts/run.types';
 import { attemptErrorCode, operation, uploadSnapshot, workflowGraph } from '../../../domain/run/contracts/run.types';
 import { RunUnavailableError } from '../../../domain/run/exceptions/run.error';
+import { mapAttemptJobSourceToDispatch } from '../../../domain/run/helpers/map-attempt-job-source-to-dispatch.helper';
+import { StepFunctionsService } from './step-functions.service';
 
 const versionResponse = z.object({
   id: z.uuid(),
@@ -37,6 +40,12 @@ const safeErrors: Record<z.infer<typeof attemptErrorCode>, string> = {
   INPUT_COLUMN_CONFLICT: 'Target column already exists',
   INPUT_UNAVAILABLE: 'Attempt input is unavailable',
   OUTPUT_INVALID: 'Output CSV could not be accepted',
+};
+
+const awsEnvironmentFailure: CompletedAttempt = {
+  outcome: 'FAILED',
+  code: 'EXECUTOR_ENVIRONMENT_FAILED',
+  message: 'The selected AWS environment could not complete the attempt',
 };
 
 function classifyDispatchRejection(status: number): CompletedAttempt {
@@ -72,7 +81,10 @@ async function readJson<T>(url: string, schema: z.ZodType<T>, options: RequestIn
 
 @Injectable()
 export class RunClients {
-  constructor(@Inject(RUNS_SETTINGS) private readonly settings: RunsEnvironment) {}
+  constructor(
+    @Inject(RUNS_SETTINGS) private readonly settings: RunsEnvironment,
+    private readonly stepFunctions: StepFunctionsService,
+  ) {}
 
   async readWorkflow(id: string, session: SessionCredentials): Promise<PublishedWorkflow> {
     const base = this.settings.WORKFLOWS_ORIGIN + '/api/v1';
@@ -110,15 +122,78 @@ export class RunClients {
     return input;
   }
 
-  async executeAttempt(attempt: ClaimedAttempt): Promise<CompletedAttempt> {
-    const outputPath = '/attempts/' + attempt.id + '/output';
+  async executeAttempt(attempt: DispatchableAttempt): Promise<CompletedAttempt | null> {
+    if (attempt.stateMachineArn) {
+      return this.executeAwsAttempt(attempt, attempt.stateMachineArn);
+    }
     if (attempt.wasClaimed) {
-      const registered = await this.readUpload(outputPath, attempt.ownerId);
+      const registered = await this.readAttemptOutput(attempt);
       if (registered) {
         return { outcome: 'SUCCEEDED', output: registered };
       }
     }
+    return this.executeLocalAttempt(attempt);
+  }
 
+  private async executeAwsAttempt(
+    attempt: DispatchableAttempt,
+    stateMachineArn: string,
+  ): Promise<CompletedAttempt | null> {
+    const deadline = attempt.awsDeadline.getTime();
+    const beforeDeadline = (): boolean => Date.now() < deadline;
+    // A failed recovery probe must not block Step Functions polling or deadline handling.
+    const registered = attempt.wasClaimed ? await this.readAttemptOutput(attempt).catch(() => null) : null;
+    if (registered) {
+      return { outcome: 'SUCCEEDED', output: registered };
+    }
+    if (!attempt.runtimeEnvironment || !beforeDeadline()) {
+      return awsEnvironmentFailure;
+    }
+    const execution = await this.stepFunctions
+      .getOrStartExecution({
+        attemptId: attempt.id,
+        stateMachineArn,
+        environment: attempt.runtimeEnvironment,
+        deadline,
+      })
+      .catch((error: unknown) => {
+        if (beforeDeadline()) {
+          throw error;
+        }
+        return null;
+      });
+    if (!execution) {
+      return awsEnvironmentFailure;
+    }
+    if (execution.status === 'PENDING') {
+      return beforeDeadline() ? null : awsEnvironmentFailure;
+    }
+    const output = await this.readAttemptOutput(attempt).catch((error: unknown) => {
+      if (beforeDeadline()) {
+        throw error;
+      }
+      return null;
+    });
+    if (output) {
+      return { outcome: 'SUCCEEDED', output };
+    }
+    if (execution.status === 'FAILED') {
+      return awsEnvironmentFailure;
+    }
+    try {
+      const payload: unknown = JSON.parse(execution.output);
+      const result = attemptResult.safeParse(payload);
+      if (result.success && result.data.attempt_id === attempt.id && result.data.outcome === 'FAILED') {
+        const code = result.data.error.code;
+        return { outcome: 'FAILED', code, message: safeErrors[code] };
+      }
+    } catch {
+      // Step Functions returned an unreadable result.
+    }
+    return awsEnvironmentFailure;
+  }
+
+  private async executeLocalAttempt(attempt: ClaimedAttempt): Promise<CompletedAttempt> {
     const response = await fetch(this.settings.LOCAL_EXECUTOR_ORIGIN + '/internal/v1/attempts', {
       method: 'POST',
       redirect: 'error',
@@ -127,19 +202,7 @@ export class RunClients {
         'Content-Type': 'application/json',
       },
       signal: AbortSignal.timeout(12_000),
-      body: JSON.stringify({
-        owner_id: attempt.ownerId,
-        job: {
-          contract_version: 1,
-          attempt_id: attempt.id,
-          input_kind: 'CSV',
-          operation_code: attempt.operation.code,
-          operation_version: attempt.operation.version,
-          parameters: attempt.operation.parameters,
-          input: { upload_id: attempt.inputUploadId },
-          input_delimiter: attempt.inputDelimiter,
-        },
-      }),
+      body: JSON.stringify(mapAttemptJobSourceToDispatch(attempt)),
     });
     if (!response.ok) {
       await response.body?.cancel();
@@ -159,11 +222,15 @@ export class RunClients {
       return { outcome: 'FAILED', code: result.error.code, message: safeErrors[result.error.code] };
     }
 
-    const output = await this.readUpload(outputPath, attempt.ownerId);
+    const output = await this.readAttemptOutput(attempt);
     if (!output || output.id !== result.output.upload_id) {
       throw new Error('Attempt output registration could not be verified');
     }
     return { outcome: 'SUCCEEDED', output };
+  }
+
+  private readAttemptOutput(attempt: ClaimedAttempt): Promise<UploadSnapshot | null> {
+    return this.readUpload('/attempts/' + attempt.id + '/output', attempt.ownerId);
   }
 
   private readUpload(path: string, ownerId: string): Promise<UploadSnapshot | null> {

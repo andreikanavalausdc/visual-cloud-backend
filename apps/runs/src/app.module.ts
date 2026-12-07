@@ -11,6 +11,7 @@ import { AUTH_ORIGIN, AuthClient } from '../../../libs/shared/src/modules/auth-c
 import { runsDataSource } from './configs/runs-data-source';
 import type { RunsEnvironment } from './configs/schema.config';
 import { RUNS_SETTINGS } from './configs/schema.config';
+import { InternalAwsAttemptsController } from './domain/run/controllers/internal-aws-attempts.controller';
 import { RunsController } from './domain/run/controllers/runs.controller';
 import { RunsRepository } from './domain/run/repositories/runs.repository';
 import { RunDeliveryService } from './domain/run/services/run-delivery.service';
@@ -18,6 +19,7 @@ import { RunsService } from './domain/run/services/runs.service';
 import { SelectionRepository } from './domain/selection/repositories/selection.repository';
 import { SelectionService } from './domain/selection/services/selection.service';
 import { RunClients } from './modules/run-clients/services/run-clients.service';
+import { StepFunctionsService } from './modules/run-clients/services/step-functions.service';
 
 @Module({})
 class AppModule {}
@@ -26,7 +28,7 @@ export async function createRunsApp(settings: RunsEnvironment): Promise<NestExpr
   const app = await createHttpApp(
     {
       module: AppModule,
-      controllers: [RunsController],
+      controllers: [RunsController, InternalAwsAttemptsController],
       providers: [
         { provide: RUNS_SETTINGS, useValue: settings },
         { provide: AUTH_ORIGIN, useValue: settings.AUTH_ORIGIN },
@@ -34,6 +36,7 @@ export async function createRunsApp(settings: RunsEnvironment): Promise<NestExpr
         AuthClient,
         DatabaseShutdown,
         RunClients,
+        StepFunctionsService,
         RunsRepository,
         RunsService,
         SelectionRepository,

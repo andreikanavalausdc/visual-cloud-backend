@@ -1,8 +1,11 @@
-import { Injectable } from '@nestjs/common';
+import { Inject, Injectable } from '@nestjs/common';
 
+import type { RunsEnvironment } from '../../../configs/schema.config';
+import { RUNS_SETTINGS } from '../../../configs/schema.config';
 import { RunClients } from '../../../modules/run-clients/services/run-clients.service';
 import type { ForecastSet } from '../../selection/contracts/selection.types';
 import { SelectionService } from '../../selection/services/selection.service';
+import type { AttemptJobSource, ClaimAwsAttemptInput } from '../contracts/attempt-dispatch.types';
 import type {
   AcceptedRun,
   CreateRunInput,
@@ -66,7 +69,12 @@ export class RunsService {
     private readonly repository: RunsRepository,
     private readonly clients: RunClients,
     private readonly selection: SelectionService,
+    @Inject(RUNS_SETTINGS) private readonly settings: RunsEnvironment,
   ) {}
+
+  claimAwsAttempt(input: ClaimAwsAttemptInput): Promise<AttemptJobSource | null> {
+    return this.repository.claimAwsAttempt(input);
+  }
 
   async forecast(
     params: Pick<CreateRunInput, 'ownerId' | 'workflowVersionId' | 'inputUploadId'>,
@@ -95,11 +103,11 @@ export class RunsService {
       this.clients.readWorkflow(input.workflowVersionId, session),
       this.clients.readRunInput(input),
     ]);
-    const result = await this.repository.create(input, {
-      workflow: workflow.snapshot,
-      input: upload,
-      steps: executionOrder(workflow),
-    });
+    const result = await this.repository.create(
+      input,
+      { workflow: workflow.snapshot, input: upload, steps: executionOrder(workflow) },
+      { stateMachineArn: this.settings.AWS_STATE_MACHINE_ARN },
+    );
     matchRequest(result.run, input);
     return result;
   }

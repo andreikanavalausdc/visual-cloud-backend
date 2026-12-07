@@ -246,3 +246,14 @@ configured `APP_ORIGIN` is required. Origin failures return `403 ORIGIN_FORBIDDE
 
 With the executor built in the sibling checkout, run `npm run test:runs:local` for the PostgreSQL and HTTP integration
 test. Set `BE06_EXECUTOR_DIST` to the executor's `dist` directory if the checkout is elsewhere.
+
+### AWS delivery
+
+Set `AWS_STATE_MACHINE_ARN` and `AWS_EXECUTOR_TOKEN` in the Runs environment to enable AWS delivery for
+new runs. Run the migrations and activate the CSV selection profile for the deployed executor stack.
+The deployment and acceptance procedures are in the [executor runbook](../visual-cloud-executors/infra/README.md).
+
+Runs pins the state machine ARN when it accepts a run and stores the selected environment on each attempt.
+Delivery uses a Standard execution named by the attempt UUID. The private claim endpoint issues the CSV job
+once, to the selected environment. Runs verifies the output registered in Uploads and can use it even if the
+Step Functions callback was lost. Runs created before AWS was enabled keep local delivery.

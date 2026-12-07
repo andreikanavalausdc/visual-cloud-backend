@@ -27,6 +27,7 @@ import uploadsDatabase from '../apps/uploads/src/configs/uploads-data-source.js'
 import workflowsApp from '../apps/workflows/src/app.module.js';
 import workflowsDatabase from '../apps/workflows/src/configs/workflows-data-source.js';
 import databaseConfig from '../libs/shared/src/configs/database.config.js';
+import { stepFunctionsStub } from './step-functions-stub.mjs';
 
 const { uploadSnapshot } = runTypes;
 const acceptedRun = z.object({ run_id: z.uuid(), workflow_version_id: z.uuid() });
@@ -121,7 +122,7 @@ async function listen(server: LoopbackServer): Promise<string> {
 
 await test(
   'Local Runs and Selection over HTTP, PostgreSQL, Uploads and the shared executor',
-  { timeout: 60_000 },
+  { timeout: 120_000 },
   async (t) => {
     const base = databaseConfig.databaseEnvironment.parse(process.env);
     const admin = await new DataSource({ type: 'postgres', ...databaseConfig.databaseOptions(base) }).initialize();
@@ -259,7 +260,10 @@ await test(
     servers.push(forward);
     const LOCAL_EXECUTOR_ORIGIN = await listen(forward);
 
-    const runs = await provision(runsDatabase.runsDataSource, 3);
+    const runs = await provision(runsDatabase.runsDataSource, 4);
+    const decisions = new selectionRepository.SelectionRepository();
+    const initialProfile = await runs.source.transaction((manager) => decisions.findActiveProfile(manager));
+    assert.ok(initialProfile);
     const settings = {
       ...runs.config,
       AUTH_ORIGIN,
@@ -271,8 +275,10 @@ await test(
       LOCAL_EXECUTOR_TOKEN,
       APP_PORT: 3004,
     };
-    async function startRuns() {
-      const app = await runsApp.createRunsApp(settings);
+    async function startRuns(
+      overrides: { AWS_STATE_MACHINE_ARN?: string; AWS_EXECUTOR_TOKEN?: string; UPLOADS_ORIGIN?: string } = {},
+    ) {
+      const app = await runsApp.createRunsApp({ ...settings, ...overrides });
       apps.add(app);
       await app.listen(0, '127.0.0.1');
       return { app, origin: await app.getUrl() };
@@ -535,8 +541,8 @@ await test(
     );
     assert.notEqual(newer.version.id, version.version.id);
 
-    async function completed(runId: string): Promise<z.infer<typeof snapshot>> {
-      for (let poll = 0; poll < 80; poll++) {
+    async function completed(runId: string, polls = 80): Promise<z.infer<typeof snapshot>> {
+      for (let poll = 0; poll < polls; poll++) {
         const state = await json(await read('runs/' + runId), 200, snapshot);
         if (state.run.finished_at) {
           return state;
@@ -669,7 +675,6 @@ await test(
 
     await http.app.close();
     apps.delete(http.app);
-    const decisions = new selectionRepository.SelectionRepository();
     const selection = new selectionService.SelectionService(runs.source, decisions);
     const repository = new runsRepository.RunsRepository(runs.source, selection);
     const [exportNode] = newer.graph.nodes;
@@ -1008,7 +1013,163 @@ await test(
       assert.equal(details.decisions[0]?.input_upload_id, details.attempts[0]?.input.id);
     });
 
-    await t.test('the Selection migration preserves BE-06 runs and attempts', async () => {
+    await t.test(
+      'the AWS transport follows Selection and recovers a registered output after a lost callback',
+      async (awsTest) => {
+        const arn = 'arn:aws:states:eu-central-1:123456789012:stateMachine:visual-cloud-attempts';
+        const token = randomBytes(32).toString('base64url');
+        let mockOrigin = '';
+        const adapter: unknown = load(
+          resolve(process.env.BE06_EXECUTOR_DIST ?? '../visual-cloud-executors/dist', 'aws/aws-attempt.js'),
+        );
+        assert.ok(adapter && typeof adapter === 'object' && 'executeAwsAttempt' in adapter);
+        assert.ok(typeof adapter.executeAwsAttempt === 'function');
+        const execute = adapter.executeAwsAttempt;
+        const stub = stepFunctionsStub({
+          arn,
+          uploadOrigin: UPLOADS_ORIGIN,
+          async execute({ attempt_id, environment }) {
+            await Reflect.apply(execute, undefined, [
+              {
+                RUNS_ORIGIN: http.origin,
+                AWS_EXECUTOR_TOKEN: token,
+                UPLOADS_ORIGIN: mockOrigin,
+                UPLOADS_INTERNAL_TOKEN,
+              },
+              environment,
+              { attempt_id, task_token: attempt_id },
+            ]);
+          },
+        });
+        servers.push(stub.server);
+        mockOrigin = await listen(stub.server);
+        const awsOverrides = {
+          AWS_ENDPOINT_URL_SFN: mockOrigin,
+          AWS_REGION: 'eu-central-1',
+          AWS_ACCESS_KEY_ID: 'test',
+          AWS_SECRET_ACCESS_KEY: 'test',
+          AWS_MAX_ATTEMPTS: '1',
+        };
+        const previousEnvironment = Object.entries(awsOverrides).map(
+          ([key]) => [key, process.env[key]] satisfies [string, string | undefined],
+        );
+        Object.assign(process.env, awsOverrides);
+        try {
+          await http.app.close();
+          apps.delete(http.app);
+          http = await startRuns({ AWS_STATE_MACHINE_ARN: arn, AWS_EXECUTOR_TOKEN: token });
+          const localDispatches = dispatched.length;
+          const unauthenticated = await fetch(http.origin + '/internal/v1/attempts/' + randomUUID() + '/claim', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ environment: 'LAMBDA' }),
+          });
+          await json(unauthenticated, 401, safeError);
+
+          for (const environment of ['LAMBDA', 'WORKER', 'FARGATE']) {
+            await runs.source.transaction(async (manager) => {
+              await manager.query('UPDATE app.selection_profiles SET is_active = false WHERE is_active');
+              await manager.query('INSERT INTO app.selection_profiles VALUES ($1, $2, true)', [
+                randomUUID(),
+                {
+                  ...initialProfile.definition,
+                  runtimes: initialProfile.definition.runtimes.filter((runtime) => runtime.environment === environment),
+                },
+              ]);
+            });
+            const request = { ...original, request_key: randomUUID(), forecast_id: undefined };
+            const startIndex = stub.starts.length;
+            const reads = stub.inputReads();
+            if (environment === 'WORKER') {
+              stub.loseCallback();
+            }
+            const run = await json(await submit(request), 201, acceptedRun);
+            const final = await completed(run.run_id, 200);
+            assert.equal(final.run.status, 'SUCCEEDED');
+            assert.equal(await outputBytes(final), 'item,amount\nB,15\nC,25\n');
+            assert.equal(stub.inputReads() - reads, 4);
+            const dispatchedJobs = stub.starts.slice(startIndex);
+            assert.deepEqual(
+              dispatchedJobs.map((job) => job.environment),
+              Array(4).fill(environment),
+            );
+            assert.equal(new Set(dispatchedJobs.map((job) => job.attempt_id)).size, 4);
+            for (const [index, job] of dispatchedJobs.entries()) {
+              const execution = stub.executions.get(job.attempt_id);
+              assert.ok(execution);
+              assert.equal(execution.callbacks, 1);
+              if (environment === 'WORKER' && index === 0) {
+                assert.equal(execution.status, 'RUNNING');
+                assert.equal(execution.attempts.length, 3);
+                assert.equal(execution.attempts.filter((attempt) => attempt.status === 'rejected').length, 1);
+              }
+            }
+
+            stub.failEnvironment();
+            const rejected = await json(await submit({ ...request, request_key: randomUUID() }), 201, acceptedRun);
+            const failed = await completed(rejected.run_id);
+            assert.equal(failed.run.error_code, 'EXECUTOR_ENVIRONMENT_FAILED');
+            assert.deepEqual(
+              failed.nodes.map((item) => item.status),
+              ['FAILED', 'SKIPPED', 'SKIPPED', 'SKIPPED'],
+            );
+            assert.deepEqual(failed.results, []);
+          }
+          await awsTest.test('Uploads 503 allows AWS polling and settles the attempt at its deadline', async () => {
+            await http.app.close();
+            apps.delete(http.app);
+            http = await startRuns({
+              AWS_STATE_MACHINE_ARN: arn,
+              AWS_EXECUTOR_TOKEN: token,
+              UPLOADS_ORIGIN: mockOrigin,
+            });
+            stub.failOutputReads();
+            stub.failEnvironment();
+            const startIndex = stub.starts.length;
+            const run = await json(
+              await submit({ ...original, request_key: randomUUID(), forecast_id: undefined }),
+              201,
+              acceptedRun,
+            );
+            const followUpPoll = () => {
+              const started = stub.starts[startIndex];
+              return started && stub.descriptions.filter((id) => id === started.attempt_id).length >= 2
+                ? started
+                : null;
+            };
+            for (let poll = 0; poll < 80 && !followUpPoll(); poll++) {
+              await wait(100);
+            }
+            const started = followUpPoll();
+            assert.ok(started, 'Runs must query Step Functions even when the registered output cannot be read');
+            await runs.source.query(
+              "UPDATE app.task_attempts SET started_at = NOW() - INTERVAL '11 minutes' WHERE id = $1",
+              [started.attempt_id],
+            );
+            const failed = await completed(run.run_id);
+            assert.equal(failed.run.status, 'FAILED');
+            assert.equal(failed.run.error_code, 'EXECUTOR_ENVIRONMENT_FAILED');
+            assert.deepEqual(
+              failed.nodes.map((item) => item.status),
+              ['FAILED', 'SKIPPED', 'SKIPPED', 'SKIPPED'],
+            );
+            assert.deepEqual(failed.results, []);
+            assert.equal(stub.starts.length, startIndex + 1);
+          });
+          assert.equal(dispatched.length, localDispatches);
+        } finally {
+          for (const [key, value] of previousEnvironment) {
+            if (value === undefined) {
+              delete process.env[key];
+            } else {
+              process.env[key] = value;
+            }
+          }
+        }
+      },
+    );
+
+    await t.test('the Selection and AWS migrations preserve existing local runs and attempts', async () => {
       const { source: legacy, config } = await provision((settings) =>
         runsDatabase
           .runsDataSource(settings)
@@ -1083,7 +1244,7 @@ await test(
       assert.ok(previousBlocked.alternatives.every((alternative) => !alternative.launchAllowed));
       const upgraded = await runsDatabase.runsDataSource(config).initialize();
       sources.push(upgraded);
-      assert.equal((await upgraded.runMigrations()).length, 1);
+      assert.equal((await upgraded.runMigrations()).length, 2);
       assert.equal((await upgraded.runMigrations()).length, 0);
       const upgradedRepository = new runsRepository.RunsRepository(
         upgraded,

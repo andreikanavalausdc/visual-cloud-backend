@@ -6,6 +6,8 @@ import { DataSource } from 'typeorm';
 import { z } from 'zod';
 
 import { SelectionService } from '../../selection/services/selection.service';
+import type { AttemptJobSource, ClaimAwsAttemptInput, DispatchableAttempt } from '../contracts/attempt-dispatch.types';
+import { attemptJobSource, awsAttemptWindowSeconds, dispatchableAttempt } from '../contracts/attempt-dispatch.types';
 import type {
   AcceptedRun,
   ClaimedAttempt,
@@ -19,14 +21,7 @@ import type {
   RunSnapshot,
   UploadSnapshot,
 } from '../contracts/run.types';
-import {
-  acceptedRun,
-  claimedAttempt,
-  executionSnapshot,
-  operation,
-  runPriority,
-  storedRunSnapshot,
-} from '../contracts/run.types';
+import { acceptedRun, executionSnapshot, operation, runPriority, storedRunSnapshot } from '../contracts/run.types';
 import type { RunNode, RunNodeParams } from '../contracts/run-node.types';
 import { runNode } from '../contracts/run-node.types';
 
@@ -63,7 +58,11 @@ export class RunsRepository {
     return acceptedRun.array().parse(rows)[0] ?? null;
   }
 
-  create(input: CreateRunInput, snapshot: CreateRunSnapshot): Promise<{ run: AcceptedRun; created: boolean }> {
+  create(
+    input: CreateRunInput,
+    snapshot: CreateRunSnapshot,
+    options?: { stateMachineArn?: string },
+  ): Promise<{ run: AcceptedRun; created: boolean }> {
     return this.database.transaction(async (manager) => {
       await manager.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [
         input.ownerId + ':' + input.workflowVersionId + ':' + input.requestKey,
@@ -76,8 +75,8 @@ export class RunsRepository {
       const profile = await this.selection.resolveLaunchProfile(manager, input);
       const rows: unknown = await manager.query(
         `INSERT INTO app.runs (id, owner_id, workflow_version_id, input_upload_id, request_key, priority,
-                              workflow_snapshot, input_snapshot, selection_profile_id, forecast_id)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+                              workflow_snapshot, input_snapshot, selection_profile_id, forecast_id, aws_state_machine_arn)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
          RETURNING ${acceptedColumns}`,
         [
           randomUUID(),
@@ -90,6 +89,7 @@ export class RunsRepository {
           snapshot.input,
           profile.id,
           input.forecastId ?? null,
+          options?.stateMachineArn ?? null,
         ],
       );
       const [run] = acceptedRun.array().parse(rows);
@@ -188,12 +188,14 @@ export class RunsRepository {
     return runNode.array().parse(rows)[0] ?? null;
   }
 
-  claimAttempt(): Promise<ClaimedAttempt | null> {
+  claimAttempt(): Promise<DispatchableAttempt | null> {
     return this.database.transaction(async (manager) => {
       const rows: unknown = await manager.query(
         `SELECT attempt.id, node.id AS "executionId", node.run_id AS "runId", run.owner_id AS "ownerId",
                 attempt.input_upload_id AS "inputUploadId", attempt.input_delimiter AS "inputDelimiter",
-                node.operation, node.position, (attempt.started_at IS NOT NULL) AS "wasClaimed"
+                node.operation, node.position, (attempt.started_at IS NOT NULL) AS "wasClaimed",
+                run.aws_state_machine_arn AS "stateMachineArn", attempt.runtime_environment AS "runtimeEnvironment",
+                COALESCE(attempt.started_at, NOW()) + $1 * INTERVAL '1 second' AS "awsDeadline"
          FROM app.run_outbox AS outbox
          JOIN app.task_attempts AS attempt ON attempt.id = outbox.attempt_id
          JOIN app.node_executions AS node ON node.id = attempt.execution_id
@@ -201,8 +203,9 @@ export class RunsRepository {
          WHERE outbox.delivered_at IS NULL AND outbox.available_at <= NOW()
          ORDER BY outbox.available_at, outbox.attempt_id
          LIMIT 1 FOR UPDATE OF outbox SKIP LOCKED`,
+        [awsAttemptWindowSeconds],
       );
-      const [attempt] = claimedAttempt.array().parse(rows);
+      const [attempt] = dispatchableAttempt.array().parse(rows);
       if (!attempt) {
         return null;
       }
@@ -213,6 +216,9 @@ export class RunsRepository {
          WHERE attempt_id = $1`,
         [attempt.id, leaseToken, leaseMilliseconds],
       );
+      if (attempt.stateMachineArn && attempt.wasClaimed) {
+        return { ...attempt, leaseToken };
+      }
       await manager.query(
         `UPDATE app.task_attempts SET status = 'RUNNING', started_at = COALESCE(started_at, NOW()) WHERE id = $1`,
         [attempt.id],
@@ -226,6 +232,44 @@ export class RunsRepository {
         [attempt.runId],
       );
       return { ...attempt, leaseToken };
+    });
+  }
+
+  async claimAwsAttempt(input: ClaimAwsAttemptInput): Promise<AttemptJobSource | null> {
+    const rows: unknown = await this.database.query(
+      `WITH claimed AS (
+         UPDATE app.task_attempts AS attempt SET aws_claimed_at = clock_timestamp()
+         FROM app.node_executions AS node, app.runs AS run
+         WHERE attempt.id = $1 AND attempt.runtime_environment = $2
+           AND node.id = attempt.execution_id AND run.id = node.run_id AND run.aws_state_machine_arn IS NOT NULL
+           AND attempt.status = 'RUNNING' AND attempt.aws_claimed_at IS NULL
+           AND attempt.started_at + $3 * INTERVAL '1 second' > clock_timestamp()
+         RETURNING attempt.id, run.owner_id AS "ownerId", attempt.input_upload_id AS "inputUploadId",
+                   attempt.input_delimiter AS "inputDelimiter", node.operation
+       )
+       SELECT * FROM claimed`,
+      [input.id, input.environment, awsAttemptWindowSeconds],
+    );
+    return attemptJobSource.array().parse(rows)[0] ?? null;
+  }
+
+  async deferAttempt(attempt: ClaimedAttempt): Promise<void> {
+    await this.database.transaction(async (manager) => {
+      if (!(await this.lockClaim(manager, attempt))) {
+        return;
+      }
+      await manager.query(
+        `UPDATE app.run_outbox SET lease_token = NULL, available_at = NOW() + INTERVAL '2 seconds' WHERE attempt_id = $1`,
+        [attempt.id],
+      );
+      await manager.query(
+        `WITH resumed AS (
+           UPDATE app.node_executions SET status_reason = NULL
+           WHERE id = $1 AND status_reason = 'DELIVERY_RETRY_SCHEDULED' RETURNING run_id
+         )
+         UPDATE app.runs SET revision = revision + 1 WHERE id IN (SELECT run_id FROM resumed)`,
+        [attempt.executionId],
+      );
     });
   }
 
@@ -332,6 +376,7 @@ export class RunsRepository {
     },
   ): Promise<boolean> {
     let decisionId: string | null = null;
+    let runtimeEnvironment: string | null = null;
     if (params.profileId) {
       const decision = await this.selection.selectRuntime(manager, {
         executionId: params.executionId,
@@ -350,13 +395,19 @@ export class RunsRepository {
         return true;
       }
       decisionId = decision.id;
+      const candidate = decision.candidates.find((item) => item.id === decision.selectedCandidateId);
+      if (!candidate?.eligible) {
+        throw new Error('Stored selection has no eligible runtime');
+      }
+      runtimeEnvironment = candidate.runtimeConfiguration.environment;
     }
 
     const attemptId = randomUUID();
     await manager.query(
-      `INSERT INTO app.task_attempts (id, execution_id, input_upload_id, input_delimiter, selection_decision_id)
-       VALUES ($1, $2, $3, $4, $5)`,
-      [attemptId, params.executionId, params.upload.id, params.delimiter, decisionId],
+      `INSERT INTO app.task_attempts
+         (id, execution_id, input_upload_id, input_delimiter, selection_decision_id, runtime_environment)
+       VALUES ($1, $2, $3, $4, $5, $6)`,
+      [attemptId, params.executionId, params.upload.id, params.delimiter, decisionId, runtimeEnvironment],
     );
     await manager.query('INSERT INTO app.run_outbox (attempt_id) VALUES ($1)', [attemptId]);
     return false;

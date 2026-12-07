@@ -42,6 +42,10 @@ export class RunDeliveryService implements OnApplicationBootstrap, OnModuleDestr
         delay = 0;
         try {
           const result = await this.clients.executeAttempt(attempt);
+          if (!result) {
+            await this.repository.deferAttempt(attempt);
+            return;
+          }
           const delimiter =
             result.outcome === 'SUCCEEDED' && attempt.operation.code === 'export'
               ? csvDelimiter.parse(attempt.operation.parameters.delimiter)

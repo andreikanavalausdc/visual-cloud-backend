@@ -143,7 +143,8 @@ export const attemptErrorCode = z.enum([
   'INPUT_UNAVAILABLE',
   'OUTPUT_INVALID',
 ]);
-type ExecutorRejectionCode = 'EXECUTOR_JOB_REJECTED' | 'EXECUTOR_JOB_TOO_LARGE' | 'EXECUTOR_CONFIGURATION_ERROR';
+type ExecutorRejectionCode =
+  'EXECUTOR_JOB_REJECTED' | 'EXECUTOR_JOB_TOO_LARGE' | 'EXECUTOR_CONFIGURATION_ERROR' | 'EXECUTOR_ENVIRONMENT_FAILED';
 
 export type CompletedAttempt =
   | { outcome: 'SUCCEEDED'; output: UploadSnapshot }
