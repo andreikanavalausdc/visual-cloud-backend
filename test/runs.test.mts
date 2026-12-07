@@ -2,7 +2,7 @@ import 'reflect-metadata';
 
 import assert from 'node:assert/strict';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer, Server } from 'node:http';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -35,6 +35,11 @@ import passwordHashing from '../apps/users/src/modules/password-hashing/password
 import workflowsApp from '../apps/workflows/src/app.module.js';
 import workflowsDatabase from '../apps/workflows/src/configs/workflows-data-source.js';
 import databaseConfig from '../libs/shared/src/configs/database.config.js';
+import research from '../tools/runs/csv-research.js';
+import researchProtocol from '../tools/runs/research/csv-protocol.js';
+import researchClient from '../tools/runs/research/research-client.js';
+import researchReport from '../tools/runs/research/research-report.js';
+import researchStore from '../tools/runs/research/research-store.js';
 import { stepFunctionsStub } from './step-functions-stub.mjs';
 
 const { uploadSnapshot } = runTypes;
@@ -199,7 +204,7 @@ async function listen(server: LoopbackServer): Promise<string> {
 
 await test(
   'Local Runs and Selection over HTTP, PostgreSQL, Uploads and the shared executor',
-  { timeout: 120_000 },
+  { timeout: 180_000 },
   async (t) => {
     const base = databaseConfig.databaseEnvironment.parse(process.env);
     const admin = await new DataSource({ type: 'postgres', ...databaseConfig.databaseOptions(base) }).initialize();
@@ -1662,6 +1667,263 @@ await test(
               monitor.mock.restore();
             }
           });
+          await awsTest.test(
+            'CSV research preserves group outcomes and calibrates using only verified calibration runs',
+            async (researchTest) => {
+              const directory = join(storageDir, 'research');
+              const deployment = join(storageDir, 'deployment.json');
+              await writeFile(
+                deployment,
+                JSON.stringify({
+                  dataOrigin: 'SYNTHETIC',
+                  backendRevision: '0'.repeat(40),
+                  executorsRevision: '1'.repeat(40),
+                  deploymentRevision: 'step-functions-stub',
+                }),
+              );
+              const manager = runs.source.manager;
+              const baseline = {
+                id: randomUUID(),
+                definition: {
+                  ...initialProfile.definition,
+                  costModel: {
+                    ...initialProfile.definition.costModel,
+                    id: randomUUID(),
+                    version: 2,
+                    includesWorkerIdle: true,
+                  },
+                  runtimes: initialProfile.definition.runtimes.map((runtime) => ({
+                    ...runtime,
+                    region: 'eu-central-1',
+                  })),
+                },
+              };
+              await researchStore.activateProfile(manager, baseline);
+              const client = await researchClient.ResearchClient.connect({
+                APP_ORIGIN,
+                AUTH_ORIGIN,
+                WORKFLOWS_ORIGIN,
+                UPLOADS_ORIGIN,
+                RESEARCH_RUNS_ORIGIN: http.origin,
+                AWS_STATE_MACHINE_ARN: arn,
+                RESEARCH_EMAIL: owner.email,
+                RESEARCH_PASSWORD: password,
+              });
+              await research.prepare(
+                directory,
+                manager,
+                client,
+                { stateMachineArn: arn, databaseName: runs.config.DB_DATABASE },
+                deployment,
+              );
+              const completePlan = await researchStore.readDocument(
+                directory,
+                'plan.json',
+                researchProtocol.planDocument,
+              );
+              const evaluation = completePlan.conditions.filter(({ split }) => split === 'EVALUATION');
+              assert.equal(evaluation.length, 24);
+              assert.equal(evaluation.filter(({ exclusion }) => exclusion !== null).length, 0);
+              const phaseCount = (dataset: string) =>
+                completePlan.schedule
+                  .filter(({ conditionId }) => conditionId.startsWith(dataset))
+                  .reduce((count, { requestKeys }) => count + requestKeys.length, 0);
+              assert.equal(phaseCount('CALIBRATION'), 30);
+              assert.equal(phaseCount('EVALUATION'), 240);
+              assert.equal(new Set(completePlan.fixtures.map(({ inputSha256 }) => inputSha256)).size, 4);
+              const calibration = completePlan.schedule.find(
+                ({ conditionId }) => conditionId === 'CALIBRATION-SMALL-ISOLATED-WORKER_ONLY',
+              );
+              const grouped = completePlan.schedule.find(
+                ({ conditionId }) => conditionId === 'EVALUATION-SMALL-GROUPED-AUTO_BALANCED',
+              );
+              const next = completePlan.schedule.find(
+                ({ conditionId }) => conditionId === 'EVALUATION-SMALL-ISOLATED-AUTO_CHEAPEST',
+              );
+              const interruptedKey = grouped?.requestKeys[2];
+              const nextKey = next?.requestKeys[0];
+              assert.ok(calibration && grouped && next && interruptedKey && nextKey);
+              const plan = { ...completePlan, schedule: [calibration, grouped, next] };
+              const params = { directory, plan, manager, client, automatic: null };
+              const windowStart = new Date();
+              await assert.rejects(research.runSplit(params, 'EVALUATION'), /Freeze the calibration/);
+              await research.runSplit(params, 'CALIBRATION');
+              assert.equal((await researchStore.activeProfile(manager))?.id, baseline.id);
+              const calibrated = researchReport.calibrate(plan, await researchStore.readTrials(directory, plan));
+              assert.equal(calibrated.profile.definition.observations.length, 4);
+              assert.ok(
+                Object.values(calibrated.sources)
+                  .flat()
+                  .every(({ requestKey }) => calibration.requestKeys.includes(requestKey)),
+              );
+              const evaluationParams = { ...params, automatic: calibrated.profile };
+              const submitTrial = client.submit.bind(client);
+              const submitted: string[] = [];
+              const launch = researchTest.mock.method(
+                client,
+                'submit',
+                async (request: Parameters<typeof submitTrial>[0]) => {
+                  submitted.push(request.requestKey);
+                  if (request.requestKey === interruptedKey) {
+                    throw new Error('runs: HTTP request failed or timed out');
+                  }
+                  if (request.requestKey === nextKey && submitted.filter((key) => key === nextKey).length === 1) {
+                    throw new researchClient.ResearchHttpError(408, 'HTTP_ERROR', 'runs');
+                  }
+                  return submitTrial(request);
+                },
+              );
+              stub.failEnvironment();
+              await assert.rejects(research.runSplit(evaluationParams, 'EVALUATION'), /uncertain or incompatible run/);
+              assert.deepEqual(submitted, grouped.requestKeys);
+              const beforeResume = await researchStore.readTrials(directory, plan);
+              assert.equal(beforeResume.size, 4);
+              const phaseBeforeResume: unknown = JSON.parse(
+                await readFile(join(directory, 'evaluation-phase.json'), 'utf8'),
+              );
+              const originalPhase = z
+                .object({ startedAt: z.string(), finishedAt: z.string(), error: z.string() })
+                .parse(phaseBeforeResume);
+              // Reproduce a phase file written by the original, non-resumable CLI.
+              await researchStore.writeDocument(directory, 'evaluation-phase.json', {
+                ...originalPhase,
+                completed: false,
+              });
+              await research.refreshTrials(evaluationParams);
+              await assert.rejects(research.runSplit(evaluationParams, 'EVALUATION'), /uncertain or incompatible run/);
+              await research.runSplit(evaluationParams, 'EVALUATION');
+              await research.runSplit(evaluationParams, 'EVALUATION');
+              assert.deepEqual(submitted, [...grouped.requestKeys, nextKey, nextKey]);
+              launch.mock.restore();
+              const resumedPhase: unknown = JSON.parse(
+                await readFile(join(directory, 'evaluation-phase.json'), 'utf8'),
+              );
+              assert.deepEqual(
+                z.object({ startedAt: z.string(), completed: z.boolean(), nextCohort: z.int() }).parse(resumedPhase),
+                {
+                  startedAt: originalPhase.startedAt,
+                  completed: true,
+                  nextCohort: 2,
+                },
+              );
+              const windowEnd = new Date();
+              await repository.closeWorkerObservationWindow({
+                stateMachineArn: arn,
+                selectionProfileId: plan.fixedProfiles.WORKER_ONLY.id,
+                startsAt: windowStart,
+                endsAt: windowEnd,
+                provisionedWorkerMs: windowEnd.getTime() - windowStart.getTime(),
+              });
+              await research.refreshTrials(evaluationParams);
+              const trials = await researchStore.readTrials(directory, plan);
+              assert.equal(trials.size, 5);
+              for (const key of grouped.requestKeys) {
+                assert.equal(trials.get(key)?.acceptedRunId, beforeResume.get(key)?.acceptedRunId);
+              }
+              assert.equal(trials.get(interruptedKey)?.stoppedSubmission, 'INTERRUPTED_GROUP');
+              const report = researchReport.buildReport(plan, trials, calibrated.profile);
+              const row = report.evaluation.find(({ id }) => id === grouped.conditionId);
+              assert.ok(row);
+              assert.equal(row.trialsTotal, 3);
+              assert.equal(row.failed, 1);
+              assert.equal(row.verifiedCorrect, 1);
+              assert.equal(row.interruptedGroupSubmissions, 1);
+              assert.equal(row.timeSampleCount, 0);
+              assert.equal(row.costSampleCount, 0);
+              assert.equal(row.medianEndToEndMs, null);
+              assert.equal(row.meanModeledCost, null);
+              assert.equal(row.fallbackRuns, 1);
+              assert.equal(row.incompleteGroups.length, 1);
+              const [incomplete] = row.incompleteGroups;
+              assert.ok(incomplete);
+              assert.equal(incomplete.acceptedRuns, 2);
+              assert.deepEqual(incomplete.requestKeys, grouped.requestKeys);
+              assert.equal(incomplete.missingSubmissions[0]?.requestKey, interruptedKey);
+              assert.equal(incomplete.missingSubmissions[0]?.reason, 'INTERRUPTED_GROUP');
+              assert.ok(
+                incomplete.missingSubmissions[0]?.errors.includes(
+                  'Submission omitted because the grouped arrival was interrupted',
+                ),
+              );
+              assert.match(researchReport.renderReport(report), /Runs accepted 2 of 3.*interrupted group/);
+              const correct = grouped.requestKeys.find(
+                (key) => trials.get(key)?.observations.at(-1)?.verification === 'PASSED',
+              );
+              assert.ok(correct);
+              const measurements = trials.get(correct)?.observations.at(-1)?.snapshot?.measurements;
+              assert.ok(measurements && measurements.end_to_end_ms !== null && measurements.modeled_cost !== null);
+              assert.equal(
+                row.trials.find(({ requestKey }) => requestKey === correct)?.evidence,
+                `trials/${correct}.json`,
+              );
+
+              // Add a complete group to the same report row to verify the exclusion is limited to one group.
+              const mixedTrials = new Map(trials);
+              const completeGroupKeys = [...grouped.requestKeys.filter((key) => key !== interruptedKey), nextKey].map(
+                (key) => {
+                  const trial = trials.get(key);
+                  const observation = trial?.observations.at(-1);
+                  assert.ok(trial && observation?.snapshot);
+                  const requestKey = randomUUID();
+                  const runId = randomUUID();
+                  mixedTrials.set(requestKey, {
+                    ...trial,
+                    conditionId: grouped.conditionId,
+                    requestKey,
+                    acceptedRunId: observation.snapshot.run.status === 'FAILED' ? null : runId,
+                    observations: [
+                      {
+                        ...observation,
+                        runId,
+                        snapshot: { ...observation.snapshot, run: { ...observation.snapshot.run, id: runId } },
+                      },
+                    ],
+                  });
+                  return requestKey;
+                },
+              );
+              const mixedPlan = {
+                ...plan,
+                schedule: [...plan.schedule, { conditionId: grouped.conditionId, requestKeys: completeGroupKeys }],
+              };
+              const mixed = researchReport
+                .buildReport(mixedPlan, mixedTrials, calibrated.profile)
+                .evaluation.find(({ id }) => id === grouped.conditionId);
+              assert.equal(mixed?.trialsTotal, 6);
+              assert.equal(mixed?.timeSampleCount, 2);
+              assert.equal(mixed?.costSampleCount, 2);
+              assert.deepEqual(mixed?.incompleteGroups, row.incompleteGroups);
+
+              const isolatedRow = report.evaluation.find(({ id }) => id === next.conditionId);
+              assert.ok(isolatedRow);
+              assert.equal(isolatedRow.timeSampleCount, 1);
+              assert.equal(isolatedRow.costSampleCount, 1);
+              const snapshot = researchTest.mock.method(client, 'snapshot', () =>
+                Promise.reject(new Error('Runs snapshot request timed out')),
+              );
+              await research.refreshTrials(evaluationParams);
+              snapshot.mock.restore();
+              const afterTimeout = await researchStore.readTrials(directory, plan);
+              const after = researchReport.buildReport(plan, afterTimeout, calibrated.profile);
+              assert.deepEqual(
+                after.evaluation.find(({ id }) => id === grouped.conditionId),
+                row,
+              );
+              assert.deepEqual(
+                after.evaluation.find(({ id }) => id === next.conditionId),
+                isolatedRow,
+              );
+              assert.deepEqual(afterTimeout.get(correct)?.observations.at(-1)?.errors, [
+                'Runs snapshot request timed out',
+              ]);
+              assert.deepEqual(
+                researchReport
+                  .calibrate(plan, trials)
+                  .profile.definition.observations.map(({ sampleCount }) => sampleCount),
+                [1, 1, 1, 1],
+              );
+            },
+          );
           await awsTest.test('Uploads 503 allows AWS polling and settles the attempt at its deadline', async () => {
             await http.app.close();
             apps.delete(http.app);
