@@ -26,7 +26,7 @@ const uploadResponse = z.object({
   state: z.literal('COMPLETE'),
   created_at: z.iso.datetime(),
   expires_at: z.null(),
-  availability: z.object({ can_download: z.literal(false), reason: z.literal('DOWNLOAD_NOT_AVAILABLE') }),
+  availability: z.object({ can_download: z.literal(true), reason: z.null() }),
   validation: z.object({ state: z.literal('PASSED'), safe_message: z.null() }),
 });
 const outputReference = z.strictObject({ upload_id: z.uuid() });
@@ -232,7 +232,7 @@ await test('BE-05 Uploads over HTTP, PostgreSQL and a private file directory', a
     );
   });
 
-  await t.test('rejects same-size corruption on both lookups, retry and executor read', async () => {
+  await t.test('rejects same-size corruption on both lookups, retry, download and executor read', async () => {
     const key = randomUUID();
     const accepted = await readUpload(await send(key), 201);
     const record = await uploads.findOneByOrFail({ id: accepted.id });
@@ -245,6 +245,7 @@ await test('BE-05 Uploads over HTTP, PostgreSQL and a private file directory', a
     const publicUpload = origin + publicPath + '/' + accepted.id;
     const internalUpload = origin + '/internal/v1/uploads/' + accepted.id + '?owner_id=' + ownerId;
     await assertError(await fetch(publicUpload, { headers: ownerHeaders }), 404, 'RESOURCE_UNAVAILABLE');
+    await assertError(await fetch(publicUpload + '/download', { headers: ownerHeaders }), 404, 'RESOURCE_UNAVAILABLE');
     await assertError(await lookup(key), 404, 'RESOURCE_UNAVAILABLE');
     await assertError(await send(key), 404, 'RESOURCE_UNAVAILABLE');
     await assertError(await fetch(internalUpload, { headers: authHeaders }), 404, 'RESOURCE_UNAVAILABLE');
@@ -252,6 +253,17 @@ await test('BE-05 Uploads over HTTP, PostgreSQL and a private file directory', a
 
     await writeFile(stored, content);
     assert.deepEqual(await readUpload(await send(key), 201), accepted);
+  });
+
+  await t.test('checks expiry and deletion at download time without revealing the file to another owner', async () => {
+    const accepted = await readUpload(await send(randomUUID()), 201);
+    const url = origin + publicPath + '/' + accepted.id + '/download';
+    const now = Date.now();
+    await uploads.update(accepted.id, { createdAt: new Date(now - 2000), expiresAt: new Date(now - 1000) });
+    await assertError(await fetch(url, { headers: ownerHeaders }), 410, 'UPLOAD_EXPIRED');
+    await assertError(await fetch(url, { headers: { Cookie: otherCookie } }), 404, 'RESOURCE_UNAVAILABLE');
+    await uploads.update(accepted.id, { state: 'DELETED' });
+    await assertError(await fetch(url, { headers: ownerHeaders }), 410, 'UPLOAD_DELETED');
   });
 
   await t.test('accepts uploads from the local Swagger origin and documents error responses', async () => {

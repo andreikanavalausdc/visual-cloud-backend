@@ -1,4 +1,6 @@
-import type { Operation, UploadSnapshot } from './run.types';
+import type { RunUploadRTO } from '../helpers/map-upload-snapshot-to-upload-rto.helper';
+import { mapUploadSnapshotToUploadRTO } from '../helpers/map-upload-snapshot-to-upload-rto.helper';
+import type { Operation } from './run.types';
 import type { RunNode } from './run-node.types';
 
 export interface RunNodeRTO {
@@ -51,8 +53,8 @@ export interface RunNodeRTO {
     finished_at: string | null;
     error_code: string | null;
     safe_error_message: string | null;
-    input: UploadSnapshot;
-    output: UploadSnapshot | null;
+    input: RunUploadRTO;
+    output: RunUploadRTO | null;
     measurements: null;
   }[];
 }
@@ -67,6 +69,7 @@ interface CostModelRTO {
 
 export function mapRunNodeToRTO(node: RunNode): RunNodeRTO {
   const { attempt } = node;
+  const now = Date.now();
   return {
     run_id: node.runId,
     execution_id: node.executionId,
@@ -129,8 +132,8 @@ export function mapRunNodeToRTO(node: RunNode): RunNodeRTO {
             finished_at: attempt.finishedAt && new Date(attempt.finishedAt).toISOString(),
             error_code: attempt.errorCode,
             safe_error_message: attempt.safeErrorMessage,
-            input: attempt.input,
-            output: attempt.output,
+            input: mapUploadSnapshotToUploadRTO(attempt.input, now),
+            output: attempt.output && mapUploadSnapshotToUploadRTO(attempt.output, now),
             measurements: null,
           },
         ]

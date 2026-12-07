@@ -16,12 +16,21 @@ import type {
   CreateRunSnapshot,
   CsvDelimiter,
   Operation,
+  RunEventsParams,
   RunParams,
   RunRequestParams,
   RunSnapshot,
   UploadSnapshot,
 } from '../contracts/run.types';
-import { acceptedRun, executionSnapshot, operation, runPriority, storedRunSnapshot } from '../contracts/run.types';
+import {
+  acceptedRun,
+  executionSnapshot,
+  operation,
+  runEventsBatchSize,
+  runPriority,
+  runSnapshot,
+  storedRunSnapshot,
+} from '../contracts/run.types';
 import type { RunNode, RunNodeParams } from '../contracts/run-node.types';
 import { runNode } from '../contracts/run-node.types';
 
@@ -123,38 +132,71 @@ export class RunsRepository {
         upload: snapshot.input,
         delimiter: ',',
       });
+      await this.recordSnapshot(manager, run.id);
       return { run: failure ? { ...run, status: 'FAILED' } : run, created: true };
     });
   }
 
   getSnapshot(params: RunParams): Promise<RunSnapshot | null> {
-    return this.database.transaction('REPEATABLE READ', async (manager) => {
-      const rows: unknown = await manager.query(
-        `SELECT ${acceptedColumns}, revision, started_at AS "startedAt", finished_at AS "finishedAt",
-                error_code AS "errorCode", safe_error_message AS "safeErrorMessage",
-                workflow_snapshot AS workflow, input_snapshot AS input,
-                (SELECT definition->'policy'->>'id' FROM app.selection_profiles WHERE id = selection_profile_id)
-                  AS "policyVersionId"
-         FROM app.runs WHERE id = $1 AND owner_id = $2`,
-        [params.id, params.ownerId],
-      );
-      const [run] = storedRunSnapshot.array().parse(rows);
-      if (!run) {
-        return null;
-      }
+    return this.database.transaction('REPEATABLE READ', (manager) => this.readSnapshot(manager, params));
+  }
 
-      const executions: unknown = await manager.query(
-        `SELECT node.id AS "executionId", node.node_id AS "nodeId", node.status, node.status_reason AS "statusReason",
-                attempt.id AS "attemptId", attempt.started_at AS "attemptStartedAt", attempt.output,
-                CASE WHEN node.status_reason = 'DELIVERY_RETRY_SCHEDULED' THEN outbox.available_at END AS "retryAt"
-         FROM app.node_executions AS node
-         LEFT JOIN app.task_attempts AS attempt ON attempt.execution_id = node.id
-         LEFT JOIN app.run_outbox AS outbox ON outbox.attempt_id = attempt.id
-         WHERE node.run_id = $1 ORDER BY node.position`,
-        [run.id],
-      );
-      return { run, nodes: executionSnapshot.array().parse(executions) };
-    });
+  async listSnapshotEvents(params: RunEventsParams): Promise<RunSnapshot[]> {
+    const rows: unknown = await this.database.query(
+      `SELECT event.snapshot FROM app.run_snapshot_events AS event
+       JOIN app.runs AS run ON run.id = event.run_id
+       WHERE run.id = $1 AND run.owner_id = $2 AND event.revision > $3
+       ORDER BY event.revision LIMIT $4`,
+      [params.id, params.ownerId, params.afterRevision, runEventsBatchSize],
+    );
+    return z
+      .object({ snapshot: runSnapshot })
+      .array()
+      .parse(rows)
+      .map((row) => row.snapshot);
+  }
+
+  private async readSnapshot(
+    manager: EntityManager,
+    params: { id: string; ownerId?: string },
+  ): Promise<RunSnapshot | null> {
+    const rows: unknown = await manager.query(
+      `SELECT ${acceptedColumns}, revision, started_at AS "startedAt", finished_at AS "finishedAt",
+              error_code AS "errorCode", safe_error_message AS "safeErrorMessage",
+              workflow_snapshot AS workflow, input_snapshot AS input,
+              (SELECT definition->'policy'->>'id' FROM app.selection_profiles WHERE id = selection_profile_id)
+                AS "policyVersionId"
+       FROM app.runs WHERE id = $1 AND ($2::uuid IS NULL OR owner_id = $2)`,
+      [params.id, params.ownerId ?? null],
+    );
+    const [run] = storedRunSnapshot.array().parse(rows);
+    if (!run) {
+      return null;
+    }
+
+    const executions: unknown = await manager.query(
+      `SELECT node.id AS "executionId", node.node_id AS "nodeId", node.status, node.status_reason AS "statusReason",
+              attempt.id AS "attemptId", attempt.started_at AS "attemptStartedAt", attempt.output,
+              CASE WHEN node.status_reason = 'DELIVERY_RETRY_SCHEDULED' THEN outbox.available_at END AS "retryAt"
+       FROM app.node_executions AS node
+       LEFT JOIN app.task_attempts AS attempt ON attempt.execution_id = node.id
+       LEFT JOIN app.run_outbox AS outbox ON outbox.attempt_id = attempt.id
+       WHERE node.run_id = $1 ORDER BY node.position`,
+      [run.id],
+    );
+    return { observedAt: new Date().toISOString(), run, nodes: executionSnapshot.array().parse(executions) };
+  }
+
+  private async recordSnapshot(manager: EntityManager, id: string): Promise<void> {
+    const snapshot = await this.readSnapshot(manager, { id });
+    if (!snapshot) {
+      throw new Error('Cannot record a snapshot for a missing run');
+    }
+    await manager.query('INSERT INTO app.run_snapshot_events (run_id, revision, snapshot) VALUES ($1, $2, $3)', [
+      id,
+      snapshot.run.revision,
+      snapshot,
+    ]);
   }
 
   async findNode(params: RunNodeParams): Promise<RunNode | null> {
@@ -231,6 +273,7 @@ export class RunsRepository {
          WHERE id = $1`,
         [attempt.runId],
       );
+      await this.recordSnapshot(manager, attempt.runId);
       return { ...attempt, leaseToken };
     });
   }
@@ -262,14 +305,20 @@ export class RunsRepository {
         `UPDATE app.run_outbox SET lease_token = NULL, available_at = NOW() + INTERVAL '2 seconds' WHERE attempt_id = $1`,
         [attempt.id],
       );
-      await manager.query(
+      const rows: unknown = await manager.query(
         `WITH resumed AS (
            UPDATE app.node_executions SET status_reason = NULL
            WHERE id = $1 AND status_reason = 'DELIVERY_RETRY_SCHEDULED' RETURNING run_id
+         ), changed AS (
+           UPDATE app.runs SET revision = revision + 1 WHERE id IN (SELECT run_id FROM resumed) RETURNING id
          )
-         UPDATE app.runs SET revision = revision + 1 WHERE id IN (SELECT run_id FROM resumed)`,
+         SELECT id FROM changed`,
         [attempt.executionId],
       );
+      const [run] = idRow.parse(rows);
+      if (run) {
+        await this.recordSnapshot(manager, run.id);
+      }
     });
   }
 
@@ -296,6 +345,7 @@ export class RunsRepository {
 
       if (!succeeded) {
         await this.failRun(manager, attempt, result);
+        await this.recordSnapshot(manager, attempt.runId);
         return;
       }
 
@@ -326,6 +376,7 @@ export class RunsRepository {
           [attempt.runId],
         );
       }
+      await this.recordSnapshot(manager, attempt.runId);
     });
   }
 
@@ -342,6 +393,7 @@ export class RunsRepository {
         attempt.executionId,
       ]);
       await manager.query('UPDATE app.runs SET revision = revision + 1 WHERE id = $1', [attempt.runId]);
+      await this.recordSnapshot(manager, attempt.runId);
     });
   }
 

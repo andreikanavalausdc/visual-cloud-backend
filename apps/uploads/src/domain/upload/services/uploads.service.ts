@@ -68,7 +68,7 @@ export class UploadsService {
   }
 
   async getById(params: OwnerUploadParams): Promise<Upload> {
-    return (await this.requireAvailable(await this.repository.findById(params))).upload;
+    return (await this.readFile(params)).upload;
   }
 
   async getByRequest(params: UploadRequestParams): Promise<Upload> {
@@ -92,7 +92,11 @@ export class UploadsService {
   }
 
   async read(params: OwnerUploadParams): Promise<Buffer> {
-    return (await this.requireAvailable(await this.repository.findById(params))).content;
+    return (await this.readFile(params)).content;
+  }
+
+  async readFile(params: OwnerUploadParams): Promise<{ upload: Upload; content: Buffer }> {
+    return this.requireAvailable(await this.repository.findById(params));
   }
 
   private findRegisteredUpload(input: RegisterUploadInput): Promise<Upload | null> {

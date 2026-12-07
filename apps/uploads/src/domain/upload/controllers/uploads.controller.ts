@@ -6,11 +6,14 @@ import {
   Param,
   Post,
   Req,
+  Res,
+  StreamableFile,
   UploadedFile,
   UseGuards,
   UseInterceptors,
 } from '@nestjs/common';
-import { ApiBody, ApiConsumes, ApiCookieAuth, ApiCreatedResponse, ApiTags } from '@nestjs/swagger';
+import { ApiBody, ApiConsumes, ApiCookieAuth, ApiCreatedResponse, ApiOkResponse, ApiTags } from '@nestjs/swagger';
+import type { Response } from 'express';
 
 import { ApiHttpError } from '../../../../../../libs/bootstrap/src/swagger';
 import { createUploadDTO, parseUploadDTO, uploadFileDTO, uploadIdDTO } from '../contracts/upload.dto';
@@ -90,5 +93,28 @@ export class UploadsController {
     const id = parseUploadDTO(uploadIdDTO, rawId);
     const upload = await this.uploads.getById({ ownerId: request.uploadOwnerId, id }).catch(toUploadHttpError);
     return mapUploadToRTO(upload);
+  }
+
+  @Get(':id/download')
+  @Header('Cache-Control', 'no-store')
+  @Header('X-Content-Type-Options', 'nosniff')
+  @ApiOkResponse({
+    description: 'CSV attachment',
+    content: { 'text/csv': { schema: { type: 'string', format: 'binary' } } },
+  })
+  @ApiHttpError('AUTH_REQUIRED')
+  @ApiHttpError('RESOURCE_UNAVAILABLE')
+  @ApiHttpError('UPLOAD_EXPIRED', 'UPLOAD_DELETED')
+  async download(
+    @Req() request: UploadRequest,
+    @Param('id') rawId: string,
+    @Res({ passthrough: true }) response: Response,
+  ): Promise<StreamableFile> {
+    const id = parseUploadDTO(uploadIdDTO, rawId);
+    const { upload, content } = await this.uploads
+      .readFile({ ownerId: request.uploadOwnerId, id })
+      .catch(toUploadHttpError);
+    response.attachment(upload.originalName).set('Content-Type', 'text/csv; charset=utf-8');
+    return new StreamableFile(content);
   }
 }

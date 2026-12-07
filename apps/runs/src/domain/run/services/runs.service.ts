@@ -11,6 +11,7 @@ import type {
   CreateRunInput,
   CreateRunSnapshot,
   PublishedWorkflow,
+  RunEventsParams,
   RunParams,
   RunRequestParams,
   RunSnapshot,
@@ -126,6 +127,10 @@ export class RunsService {
       throw new RunUnavailableError();
     }
     return snapshot;
+  }
+
+  listSnapshotEvents(params: RunEventsParams): Promise<RunSnapshot[]> {
+    return this.repository.listSnapshotEvents(params);
   }
 
   async getNode(params: RunNodeParams): Promise<RunNode> {

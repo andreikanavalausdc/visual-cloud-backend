@@ -2,7 +2,7 @@ import 'reflect-metadata';
 
 import assert from 'node:assert/strict';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { createServer, Server } from 'node:http';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -13,6 +13,8 @@ import { setTimeout as wait } from 'node:timers/promises';
 import { DataSource } from 'typeorm';
 import { z } from 'zod';
 
+import authApp from '../apps/auth/src/app.module.js';
+import authDatabase from '../apps/auth/src/configs/auth-data-source.js';
 import runsApp from '../apps/runs/src/app.module.js';
 import runsDatabase from '../apps/runs/src/configs/runs-data-source.js';
 import originalRunsMigration from '../apps/runs/src/database/migrations/1796515200003-create-runs.js';
@@ -24,6 +26,10 @@ import runtimePredictor from '../apps/runs/src/domain/selection/services/runtime
 import selectionService from '../apps/runs/src/domain/selection/services/selection.service.js';
 import uploadsApp from '../apps/uploads/src/app.module.js';
 import uploadsDatabase from '../apps/uploads/src/configs/uploads-data-source.js';
+import usersApp from '../apps/users/src/app.module.js';
+import usersDatabase from '../apps/users/src/configs/users-data-source.js';
+import userEntity from '../apps/users/src/domain/user/entities/user.schema.js';
+import passwordHashing from '../apps/users/src/modules/password-hashing/password.js';
 import workflowsApp from '../apps/workflows/src/app.module.js';
 import workflowsDatabase from '../apps/workflows/src/configs/workflows-data-source.js';
 import databaseConfig from '../libs/shared/src/configs/database.config.js';
@@ -31,7 +37,19 @@ import { stepFunctionsStub } from './step-functions-stub.mjs';
 
 const { uploadSnapshot } = runTypes;
 const acceptedRun = z.object({ run_id: z.uuid(), workflow_version_id: z.uuid() });
-const fileReference = z.object({ upload: z.object({ id: z.uuid() }), source_attempt_id: z.uuid() });
+const runUpload = uploadSnapshot.omit({ availability: true, state: true }).and(
+  z.discriminatedUnion('state', [
+    z.object({
+      state: z.literal('COMPLETE'),
+      availability: z.object({ can_download: z.literal(true), reason: z.null() }),
+    }),
+    z.object({
+      state: z.literal('EXPIRED'),
+      availability: z.object({ can_download: z.literal(false), reason: z.literal('UPLOAD_EXPIRED') }),
+    }),
+  ]),
+);
+const fileReference = z.object({ upload: runUpload, source_attempt_id: z.uuid() });
 const forecastSet = z.object({
   id: z.uuid(),
   policy_version_id: z.uuid(),
@@ -77,13 +95,14 @@ const nodeDetail = z.object({
     .object({
       id: z.uuid(),
       selection_decision_id: z.uuid().nullable(),
-      input: z.object({ id: z.uuid() }),
-      output: z.object({ id: z.uuid() }).nullable(),
+      input: runUpload,
+      output: runUpload.nullable(),
     })
     .array(),
 });
 const snapshot = z.object({
   revision: z.int(),
+  observed_at: z.iso.datetime(),
   run: z.object({
     status: z.string(),
     policy_version_id: z.uuid().nullable(),
@@ -93,6 +112,7 @@ const snapshot = z.object({
     finished_at: z.iso.datetime().nullable(),
   }),
   workflow: runTypes.workflowSnapshot,
+  input: runUpload,
   nodes: z.array(
     z.object({
       status: z.string(),
@@ -103,6 +123,41 @@ const snapshot = z.object({
   results: fileReference.array(),
   intermediate_files: fileReference.array(),
 });
+
+async function* readRunEvents(
+  response: Response,
+): AsyncGenerator<{ name: string; snapshot: z.infer<typeof snapshot>; receivedAt: number }> {
+  assert.equal(response.status, 200);
+  assert.match(response.headers.get('content-type') ?? '', /^text\/event-stream/);
+  assert.ok(response.body);
+  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+  let pending = '';
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) {
+        return;
+      }
+      pending += value;
+      const frames = pending.split('\n\n');
+      pending = frames.pop() ?? '';
+      for (const frame of frames) {
+        const lines = frame.split('\n');
+        const name = lines.find((line) => line.startsWith('event: '))?.slice(7);
+        if (!name) {
+          continue;
+        }
+        const data = lines.find((line) => line.startsWith('data: '))?.slice(6);
+        assert.ok(data);
+        const state = snapshot.parse(JSON.parse(data));
+        assert.ok(lines.includes('id: ' + state.revision));
+        yield { name, snapshot: state, receivedAt: Date.now() };
+      }
+    }
+  } finally {
+    await reader.cancel().catch(() => undefined);
+  }
+}
 
 async function json<T>(response: Response, status: number, schema: z.ZodType<T>): Promise<T> {
   const payload: unknown = await response.json();
@@ -153,27 +208,56 @@ await test(
       return { source, config };
     }
 
-    const ownerId = randomUUID();
-    const otherOwnerId = randomUUID();
-    const cookie = 'vcp_session=' + randomBytes(32).toString('base64url');
-    const otherCookie = 'vcp_session=' + randomBytes(32).toString('base64url');
-    const authServer = createServer((request, response) => {
-      const owners = new Map([
-        [cookie, ownerId],
-        [otherCookie, otherOwnerId],
-      ]);
-      const id = owners.get(request.headers.cookie ?? '');
-      if (request.url === '/api/v1/auth/session' && id) {
-        response.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ user: { id } }));
-      } else {
-        response.writeHead(401).end();
-      }
-    });
-    servers.push(authServer);
-    const AUTH_ORIGIN = await listen(authServer);
     const APP_ORIGIN = 'http://127.0.0.1:3800';
     const UPLOADS_INTERNAL_TOKEN = randomBytes(32).toString('base64url');
     const LOCAL_EXECUTOR_TOKEN = randomBytes(32).toString('base64url');
+    const USERS_INTERNAL_TOKEN = randomBytes(32).toString('base64url');
+    const users = await provision(usersDatabase.usersDataSource, 0);
+    await users.source.query(await readFile('docker/postgres/users.sql', 'utf8'));
+    const usersHttp = await usersApp.createUsersApp({ ...users.config, USERS_INTERNAL_TOKEN, APP_PORT: 3001 });
+    apps.add(usersHttp);
+    await usersHttp.listen(0, '127.0.0.1');
+
+    const auth = await provision(authDatabase.authDataSource);
+    const authHttp = await authApp.createAuthApp({
+      ...auth.config,
+      APP_ORIGIN,
+      USERS_ORIGIN: await usersHttp.getUrl(),
+      USERS_INTERNAL_TOKEN,
+      APP_PORT: 3000,
+    });
+    apps.add(authHttp);
+    await authHttp.listen(0, '127.0.0.1');
+    const AUTH_ORIGIN = await authHttp.getUrl();
+    const password = randomBytes(24).toString('base64url');
+    const passwordHash = await passwordHashing.hashPassword(password);
+
+    async function signIn(email: string): Promise<string> {
+      const response = await fetch(AUTH_ORIGIN + '/api/v1/auth/login', {
+        method: 'POST',
+        headers: { Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email, password }),
+      });
+      assert.equal(response.status, 200);
+      const cookie = response.headers.get('set-cookie')?.split(';')[0];
+      assert.match(cookie ?? '', /^vcp_session=[A-Za-z0-9_-]{43}$/);
+      assert.ok(cookie);
+      await response.json();
+      return cookie;
+    }
+
+    async function createAccount(username: string): Promise<{ id: string; email: string; cookie: string }> {
+      const id = randomUUID();
+      const email = username + '@example.test';
+      await users.source
+        .getRepository(userEntity.userSchema)
+        .insert({ id, email, username, passwordHash, isActive: true });
+      return { id, email, cookie: await signIn(email) };
+    }
+
+    const owner = await createAccount('owner');
+    const { id: ownerId, cookie } = owner;
+    const { cookie: otherCookie } = await createAccount('other-owner');
 
     const workflows = await provision(workflowsDatabase.workflowsDataSource);
     const workflowsHttp = await workflowsApp.createWorkflowsApp({
@@ -260,7 +344,7 @@ await test(
     servers.push(forward);
     const LOCAL_EXECUTOR_ORIGIN = await listen(forward);
 
-    const runs = await provision(runsDatabase.runsDataSource, 4);
+    const runs = await provision(runsDatabase.runsDataSource, 5);
     const decisions = new selectionRepository.SelectionRepository();
     const initialProfile = await runs.source.transaction((manager) => decisions.findActiveProfile(manager));
     assert.ok(initialProfile);
@@ -285,14 +369,24 @@ await test(
     }
     let http = await startRuns();
     const headers = { Cookie: cookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' };
-    const submit = (body: object, origin = APP_ORIGIN) =>
+    const submit = (body: object, origin = APP_ORIGIN, session = cookie) =>
       fetch(http.origin + '/api/v1/runs', {
         method: 'POST',
-        headers: { ...headers, Origin: origin },
+        headers: { ...headers, Origin: origin, Cookie: session },
         body: JSON.stringify(body),
       });
     const read = (path: string, session = cookie) =>
       fetch(http.origin + '/api/v1/' + path, { headers: { Cookie: session } });
+    const eventsPath = (runId: string) => http.origin + '/api/v1/runs/' + runId + '/events';
+    const connect = (url: string, session = cookie, lastEventId?: number) =>
+      fetch(url, {
+        headers: {
+          Cookie: session,
+          Origin: APP_ORIGIN,
+          ...(lastEventId === undefined ? {} : { 'Last-Event-ID': String(lastEventId) }),
+        },
+        signal: AbortSignal.timeout(15_000),
+      });
     const preview = (versionId: string, uploadId: string, session = cookie) =>
       fetch(http.origin + '/api/v1/workflow-versions/' + versionId + '/forecasts', {
         method: 'POST',
@@ -349,13 +443,13 @@ await test(
       201,
       published,
     );
-    async function upload(content: string): Promise<string> {
+    async function upload(content: string, session = cookie): Promise<string> {
       const form = new FormData();
       form.set('upload_request_key', randomUUID());
       form.set('file', new Blob([content], { type: 'text/csv' }), 'prices.csv');
       const response = await fetch(UPLOADS_ORIGIN + '/api/v1/uploads', {
         method: 'POST',
-        headers: { Cookie: cookie, Origin: APP_ORIGIN },
+        headers: { Cookie: session, Origin: APP_ORIGIN },
         body: form,
       });
       return (await json(response, 201, z.object({ id: z.uuid() }))).id;
@@ -389,6 +483,12 @@ await test(
     assert.ok(created && replay);
     const first = await json(created, 201, acceptedRun);
     assert.equal((await json(replay, 200, acceptedRun)).run_id, first.run_id);
+    const initialEvents = readRunEvents(await connect(eventsPath(first.run_id)));
+    const initialEvent = await initialEvents.next();
+    assert.ok(!initialEvent.done);
+    assert.equal(initialEvent.value.name, 'run_snapshot');
+    const disconnectedAt = initialEvent.value.snapshot.revision;
+    await initialEvents.return(undefined);
     await runs.source.query('UPDATE app.workflow_forecasts SET expires_at = NOW() WHERE id = $1', [forecast.id]);
     assert.equal(
       (await json(await submit({ ...original, request_key: randomUUID() }), 409, safeError)).error.code,
@@ -551,13 +651,17 @@ await test(
       }
       assert.fail('Run did not reach a terminal state');
     }
+    const downloadPath = (fileId: string) => UPLOADS_ORIGIN + '/api/v1/uploads/' + fileId + '/download';
     async function outputBytes(state: z.infer<typeof snapshot>): Promise<string> {
       const [file] = state.results;
       assert.ok(file);
-      const result = await fetch(UPLOADS_ORIGIN + '/internal/v1/uploads/' + file.upload.id + '?owner_id=' + ownerId, {
-        headers: { Authorization: 'Bearer ' + UPLOADS_INTERNAL_TOKEN },
-      });
+      assert.deepEqual(file.upload.availability, { can_download: true, reason: null });
+      const result = await fetch(downloadPath(file.upload.id), { headers });
       assert.equal(result.status, 200);
+      assert.equal(result.headers.get('content-type'), 'text/csv; charset=utf-8');
+      assert.match(result.headers.get('content-disposition') ?? '', /^attachment; filename="[^"]+\.csv"$/);
+      assert.equal(result.headers.get('x-content-type-options'), 'nosniff');
+      assert.equal(result.headers.get('cache-control'), 'no-store');
       return result.text();
     }
     const success = await completed(first.run_id);
@@ -578,6 +682,128 @@ await test(
     assert.equal(dispatched.length, 4);
     assert.equal(new Set(dispatched).size, 4);
     assert.equal(await outputBytes(success), 'item,amount\nB,15\nC,25\n');
+
+    await t.test('replays missed snapshots after restart and scopes events and downloads to the owner', async () => {
+      for (const path of ['workflows/' + version.workflow.id, 'workflow-versions/' + version.version.id]) {
+        const denied = await fetch(WORKFLOWS_ORIGIN + '/api/v1/' + path, { headers: { Cookie: otherCookie } });
+        assert.equal((await json(denied, 404, safeError)).error.code, 'RESOURCE_UNAVAILABLE');
+      }
+      assert.equal(
+        (await json(await connect(eventsPath(first.run_id), ''), 401, safeError)).error.code,
+        'AUTH_REQUIRED',
+      );
+      for (const id of [first.run_id, randomUUID()]) {
+        const denied = await connect(eventsPath(id), otherCookie);
+        assert.equal((await json(denied, 404, safeError)).error.code, 'RESOURCE_UNAVAILABLE');
+        assert.doesNotMatch(denied.headers.get('content-type') ?? '', /event-stream/);
+      }
+      const [file] = success.results;
+      assert.ok(file);
+      const requestDownload = (id: string, session: string) =>
+        fetch(downloadPath(id), { headers: { Cookie: session } });
+      assert.equal((await json(await requestDownload(file.upload.id, ''), 401, safeError)).error.code, 'AUTH_REQUIRED');
+      for (const id of [file.upload.id, inputId, randomUUID()]) {
+        const denied = await requestDownload(id, otherCookie);
+        assert.equal((await json(denied, 404, safeError)).error.code, 'RESOURCE_UNAVAILABLE');
+        assert.equal(denied.headers.get('content-disposition'), null);
+      }
+      const readOrigin = await connect(eventsPath(first.run_id) + '?after_revision=2147483647', cookie, disconnectedAt);
+      assert.equal(readOrigin.headers.get('access-control-allow-origin'), APP_ORIGIN);
+      assert.equal(readOrigin.headers.get('access-control-allow-credentials'), 'true');
+      const revisions: number[] = [];
+      for await (const event of readRunEvents(readOrigin)) {
+        assert.equal(event.name, 'run_snapshot');
+        revisions.push(event.snapshot.revision);
+        assert.deepEqual(event.snapshot.workflow.graph, version.graph);
+        if (event.snapshot.run.finished_at) {
+          assert.deepEqual(event.snapshot.results, success.results);
+          break;
+        }
+      }
+      assert.deepEqual(
+        revisions,
+        Array.from({ length: success.revision - disconnectedAt }, (_, index) => disconnectedAt + index + 1),
+      );
+      const invalid = await connect(eventsPath(first.run_id) + '?after_revision=-1');
+      assert.equal((await json(invalid, 400, safeError)).error.code, 'INVALID_REQUEST');
+      const resync = readRunEvents(await connect(eventsPath(first.run_id), cookie, success.revision + 1));
+      const reset = await resync.next();
+      assert.ok(!reset.done);
+      assert.equal(reset.value.name, 'resync');
+      assert.equal(reset.value.snapshot.revision, success.revision);
+      await resync.return(undefined);
+    });
+
+    await t.test('expired files are unavailable in snapshots, replayed events and attempt details', async () => {
+      const [result] = success.results;
+      assert.ok(result);
+      const [event] = z
+        .object({ snapshot: runTypes.runSnapshot })
+        .array()
+        .parse(
+          await runs.source.query('SELECT snapshot FROM app.run_snapshot_events WHERE run_id = $1 AND revision = $2', [
+            first.run_id,
+            success.revision,
+          ]),
+        );
+      assert.ok(event);
+      const recorded = event.snapshot;
+      const expiresAt = new Date().toISOString();
+      assert.ok(Date.parse(recorded.observedAt) < Date.parse(expiresAt));
+      const expiredInput = { ...recorded.run.input, expires_at: expiresAt };
+      const historical = {
+        observedAt: recorded.observedAt,
+        run: { ...recorded.run, input: expiredInput },
+        nodes: recorded.nodes.map((node) => ({
+          ...node,
+          output: node.output && { ...node.output, expires_at: expiresAt },
+        })),
+      };
+      await runs.source.transaction(async (manager) => {
+        await manager.query('UPDATE app.runs SET input_snapshot = $2 WHERE id = $1', [first.run_id, expiredInput]);
+        await manager.query(
+          `UPDATE app.task_attempts AS attempt SET output = JSONB_SET(attempt.output, '{expires_at}', TO_JSONB($2::text))
+           FROM app.node_executions AS node WHERE attempt.execution_id = node.id AND node.run_id = $1`,
+          [first.run_id, expiresAt],
+        );
+        await manager.query('UPDATE app.run_snapshot_events SET snapshot = $3 WHERE run_id = $1 AND revision = $2', [
+          first.run_id,
+          success.revision,
+          historical,
+        ]);
+      });
+      await uploads.source.query('UPDATE uploads SET expires_at = $2 WHERE id = $1', [result.upload.id, expiresAt]);
+
+      const expired = { can_download: false, reason: 'UPLOAD_EXPIRED' };
+      const current = await json(await read('runs/' + first.run_id), 200, snapshot);
+      assert.equal(current.revision, success.revision);
+      assert.equal(current.input.state, 'EXPIRED');
+      assert.deepEqual(current.input.availability, expired);
+      assert.deepEqual(
+        [...current.results, ...current.intermediate_files].map((file) => file.upload.availability),
+        [expired, expired, expired, expired],
+      );
+      const events = readRunEvents(await connect(eventsPath(first.run_id), cookie, success.revision - 1));
+      try {
+        const replay = await events.next();
+        assert.ok(!replay.done);
+        assert.equal(replay.value.name, 'run_snapshot');
+        assert.equal(replay.value.snapshot.observed_at, recorded.observedAt);
+        assert.deepEqual(replay.value.snapshot.input, current.input);
+        assert.deepEqual(replay.value.snapshot.results, current.results);
+        assert.deepEqual(replay.value.snapshot.intermediate_files, current.intermediate_files);
+      } finally {
+        await events.return(undefined);
+      }
+
+      const finalNode = recorded.nodes.at(-1);
+      assert.ok(finalNode);
+      const details = await json(await read('runs/' + first.run_id + '/nodes/' + finalNode.nodeId), 200, nodeDetail);
+      assert.deepEqual(details.attempts[0]?.input.availability, expired);
+      assert.deepEqual(details.attempts[0]?.output?.availability, expired);
+      const download = await fetch(downloadPath(result.upload.id), { headers });
+      assert.equal((await json(download, 410, safeError)).error.code, 'UPLOAD_EXPIRED');
+    });
 
     const empty = await json(
       await submit({
@@ -609,6 +835,128 @@ await test(
       ['FAILED', 'SKIPPED', 'SKIPPED', 'SKIPPED'],
     );
     assert.deepEqual(failure.results, []);
+
+    await t.test('streams failure statuses and closes an idle stream when its session is revoked', async () => {
+      for await (const event of readRunEvents(await connect(eventsPath(badInput.run_id) + '?after_revision=0'))) {
+        assert.equal(event.name, 'run_snapshot');
+        if (event.snapshot.run.finished_at) {
+          assert.equal(event.snapshot.run.error_code, 'INPUT_COLUMN_MISSING');
+          assert.deepEqual(event.snapshot.nodes, failure.nodes);
+          break;
+        }
+      }
+
+      const session = await signIn(owner.email);
+      const events = readRunEvents(await connect(eventsPath(first.run_id), session));
+      try {
+        assert.equal((await events.next()).done, false);
+        const logout = await fetch(AUTH_ORIGIN + '/api/v1/auth/logout', {
+          method: 'POST',
+          headers: { Cookie: session, Origin: APP_ORIGIN },
+        });
+        assert.equal(logout.status, 204);
+        assert.equal((await events.next()).done, true);
+        assert.equal((await connect(eventsPath(first.run_id), session)).status, 401);
+      } finally {
+        await events.return(undefined);
+      }
+    });
+
+    await t.test('delivers 100 changes over SSE and serves metadata for five concurrent sessions', async (loadTest) => {
+      const nodes = Array.from({ length: 10 }, (_, index) => ({
+        ...node('validate', { required_columns: ['price'] }),
+        client_id: 'validate-' + index,
+      }));
+      const parallelGraph = {
+        nodes,
+        edges: nodes.slice(1).map((current, index) => ({
+          source_client_id: 'validate-' + index,
+          target_client_id: current.client_id,
+        })),
+      };
+      const accounts = await Promise.all(Array.from({ length: 5 }, (_, index) => createAccount('observer-' + index)));
+      const users = await Promise.all(
+        accounts.map(async ({ cookie: session }) => {
+          const userHeaders = { ...headers, Cookie: session };
+          const [publishedVersion, userInputId] = await Promise.all([
+            fetch(WORKFLOWS_ORIGIN + '/api/v1/workflows', {
+              method: 'POST',
+              headers: userHeaders,
+              body: JSON.stringify({ request_key: randomUUID(), name: 'Validate values', graph: parallelGraph }),
+            }).then((response) => json(response, 201, published)),
+            upload('price\n15\n', session),
+          ]);
+          const workflowVersionId = publishedVersion.version.id;
+          const estimate = await json(await preview(workflowVersionId, userInputId, session), 201, forecastSet);
+          return { session, userHeaders, workflowVersionId, userInputId, estimate };
+        }),
+      );
+      const activeRuns = await Promise.all(
+        users.map(async (user) => {
+          const accepted = await json(
+            await submit(
+              {
+                request_key: randomUUID(),
+                workflow_version_id: user.workflowVersionId,
+                input_upload_id: user.userInputId,
+                priority: 'BALANCED',
+                forecast_id: user.estimate.id,
+              },
+              APP_ORIGIN,
+              user.session,
+            ),
+            201,
+            acceptedRun,
+          );
+          return { ...user, runId: accepted.run_id };
+        }),
+      );
+      const streamTimings = activeRuns.map(async (user) => {
+        const response = await connect(eventsPath(user.runId) + '?after_revision=0', user.session);
+        const latencies: number[] = [];
+        for await (const event of readRunEvents(response)) {
+          assert.equal(event.name, 'run_snapshot');
+          assert.equal(event.snapshot.revision, latencies.length + 1);
+          latencies.push(event.receivedAt - Date.parse(event.snapshot.observed_at));
+          if (event.snapshot.run.finished_at) {
+            assert.equal(event.snapshot.run.status, 'SUCCEEDED');
+            break;
+          }
+        }
+        assert.equal(latencies.length, nodes.length * 2);
+        return latencies;
+      });
+      const metadataTimings = activeRuns.map(async (user) => {
+        const urls = [
+          WORKFLOWS_ORIGIN + '/api/v1/operations',
+          WORKFLOWS_ORIGIN + '/api/v1/workflow-versions/' + user.workflowVersionId,
+          UPLOADS_ORIGIN + '/api/v1/uploads/' + user.userInputId,
+          http.origin + '/api/v1/runs/' + user.runId,
+        ];
+        const latencies: number[] = [];
+        for (const url of urls) {
+          const startedAt = performance.now();
+          const response = await fetch(url, { headers: user.userHeaders, signal: AbortSignal.timeout(3000) });
+          assert.equal(response.status, 200);
+          await response.json();
+          latencies.push(performance.now() - startedAt);
+        }
+        return latencies;
+      });
+      const [deliveries, metadataResponses] = await Promise.all([
+        Promise.all(streamTimings),
+        Promise.all(metadataTimings),
+      ]);
+      const latencies = deliveries.flat();
+      const timely = latencies.filter((latency) => latency <= 2000).length;
+      assert.equal(latencies.length, 100);
+      assert.ok(timely >= 95, timely + ' out of 100 status changes exceeded the delivery target');
+      loadTest.diagnostic(`SSE: ${timely}/100 within 2000 ms; maximum ${Math.max(...latencies)} ms`);
+      const responses = metadataResponses.flat();
+      const slowest = Math.ceil(Math.max(...responses));
+      assert.ok(slowest <= 1000, 'Metadata response exceeded 1000 ms: ' + slowest);
+      loadTest.diagnostic(`Metadata: ${responses.length} responses for 5 sessions; maximum ${slowest} ms`);
+    });
 
     await t.test('a published graph at the Workflows size limit executes through the local adapter', async () => {
       const requestKey = randomUUID();
@@ -1169,7 +1517,7 @@ await test(
       },
     );
 
-    await t.test('the Selection and AWS migrations preserve existing local runs and attempts', async () => {
+    await t.test('legacy runs survive migrations and their SSE cursors resync', async () => {
       const { source: legacy, config } = await provision((settings) =>
         runsDatabase
           .runsDataSource(settings)
@@ -1182,8 +1530,9 @@ await test(
       assert.ok(old);
       await legacy.query(
         `INSERT INTO app.runs
-         (id, owner_id, workflow_version_id, input_upload_id, request_key, priority, workflow_snapshot, input_snapshot)
-         VALUES ($1, $2, $3, $4, $5, 'BALANCED', $6, $7)`,
+         (id, owner_id, workflow_version_id, input_upload_id, request_key, priority, workflow_snapshot, input_snapshot,
+          revision)
+         VALUES ($1, $2, $3, $4, $5, 'BALANCED', $6, $7, 3)`,
         [
           runId,
           ownerId,
@@ -1191,7 +1540,7 @@ await test(
           old.run.inputUploadId,
           randomUUID(),
           old.run.workflow,
-          old.run.input,
+          { ...old.run.input, availability: { can_download: false, reason: 'DOWNLOAD_NOT_AVAILABLE' } },
         ],
       );
       await legacy.query(
@@ -1244,13 +1593,33 @@ await test(
       assert.ok(previousBlocked.alternatives.every((alternative) => !alternative.launchAllowed));
       const upgraded = await runsDatabase.runsDataSource(config).initialize();
       sources.push(upgraded);
-      assert.equal((await upgraded.runMigrations()).length, 2);
+      assert.equal((await upgraded.runMigrations()).length, 3);
       assert.equal((await upgraded.runMigrations()).length, 0);
       const upgradedRepository = new runsRepository.RunsRepository(
         upgraded,
         new selectionService.SelectionService(upgraded, decisions),
       );
       assert.equal((await upgradedRepository.getSnapshot({ ownerId, id: runId }))?.run.policyVersionId, null);
+      const legacyApp = await runsApp.createRunsApp({ ...settings, ...config });
+      apps.add(legacyApp);
+      try {
+        await legacyApp.listen(0, '127.0.0.1');
+        const url = (await legacyApp.getUrl()) + '/api/v1/runs/' + runId + '/events?after_revision=1';
+        const events = readRunEvents(await connect(url));
+        try {
+          const firstEvent = await events.next();
+          assert.ok(!firstEvent.done);
+          assert.equal(firstEvent.value.name, 'resync');
+          assert.equal(firstEvent.value.snapshot.revision, 3);
+          assert.equal(firstEvent.value.snapshot.workflow.version.id, old.run.workflowVersionId);
+          assert.deepEqual(firstEvent.value.snapshot.input.availability, { can_download: true, reason: null });
+        } finally {
+          await events.return(undefined);
+        }
+      } finally {
+        await legacyApp.close();
+        apps.delete(legacyApp);
+      }
       const node = await upgradedRepository.findNode({ ownerId, runId, nodeId: exportNode.id });
       assert.ok(node?.attempt);
       assert.equal(node.attempt.id, attemptId);

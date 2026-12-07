@@ -9,7 +9,7 @@ export interface UploadRTO {
   state: 'COMPLETE';
   created_at: string;
   expires_at: string | null;
-  availability: { can_download: false; reason: string };
+  availability: { can_download: true; reason: null };
   validation: { state: 'PASSED'; safe_message: null };
 }
 
@@ -23,7 +23,7 @@ export function mapUploadToRTO(upload: Upload): UploadRTO {
     state: 'COMPLETE',
     created_at: upload.createdAt.toISOString(),
     expires_at: upload.expiresAt?.toISOString() ?? null,
-    availability: { can_download: false, reason: 'DOWNLOAD_NOT_AVAILABLE' },
+    availability: { can_download: true, reason: null },
     validation: { state: 'PASSED', safe_message: null },
   };
 }

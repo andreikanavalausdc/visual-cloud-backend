@@ -44,7 +44,10 @@ export const uploadSnapshot = z.object({
   state: z.literal('COMPLETE'),
   created_at: z.iso.datetime(),
   expires_at: z.iso.datetime().nullable(),
-  availability: z.object({ can_download: z.literal(false), reason: z.literal('DOWNLOAD_NOT_AVAILABLE') }),
+  availability: z.discriminatedUnion('can_download', [
+    z.object({ can_download: z.literal(true), reason: z.null() }),
+    z.object({ can_download: z.literal(false), reason: z.literal('DOWNLOAD_NOT_AVAILABLE') }),
+  ]),
   validation: z.object({ state: z.literal('PASSED'), safe_message: z.null() }),
 });
 
@@ -74,6 +77,12 @@ export interface RunParams {
   id: string;
 }
 
+export interface RunEventsParams extends RunParams {
+  afterRevision: number;
+}
+
+export const runEventsBatchSize = 16;
+
 export interface SessionCredentials {
   cookieName: string;
   token: string;
@@ -96,11 +105,14 @@ export const acceptedRun = z.object({
 });
 export type AcceptedRun = z.infer<typeof acceptedRun>;
 
+const snapshotDate = z.union([z.date().transform((date) => date.toISOString()), z.iso.datetime()]);
+
 export const storedRunSnapshot = acceptedRun.extend({
+  acceptedAt: snapshotDate,
   revision: z.int().nonnegative(),
   policyVersionId: z.uuid().nullable(),
-  startedAt: z.date().nullable(),
-  finishedAt: z.date().nullable(),
+  startedAt: snapshotDate.nullable(),
+  finishedAt: snapshotDate.nullable(),
   errorCode: z.string().nullable(),
   safeErrorMessage: z.string().nullable(),
   workflow: workflowSnapshot,
@@ -112,15 +124,17 @@ export const executionSnapshot = z.object({
   status: nodeStatus,
   statusReason: z.string().nullable(),
   attemptId: z.uuid().nullable(),
-  attemptStartedAt: z.date().nullable(),
-  retryAt: z.date().nullable(),
+  attemptStartedAt: snapshotDate.nullable(),
+  retryAt: snapshotDate.nullable(),
   output: uploadSnapshot.nullable(),
 });
 
-export interface RunSnapshot {
-  run: z.infer<typeof storedRunSnapshot>;
-  nodes: z.infer<typeof executionSnapshot>[];
-}
+export const runSnapshot = z.object({
+  observedAt: z.iso.datetime(),
+  run: storedRunSnapshot,
+  nodes: executionSnapshot.array(),
+});
+export type RunSnapshot = z.infer<typeof runSnapshot>;
 
 export const claimedAttempt = z.object({
   id: z.uuid(),

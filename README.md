@@ -165,6 +165,7 @@ Retry with the original request key after an uncertain response.
 | `POST /api/v1/uploads`                         | Accepts multipart `file` and UUID `upload_request_key`. Returns 201 with confirmed CSV metadata after validating and storing the bytes. |
 | `GET /api/v1/uploads/:id`                      | Returns metadata for the current owner's available upload.                                                                              |
 | `GET /api/v1/uploads/by-request/:key`          | Recovers a completed upload by the current owner's request key.                                                                         |
+| `GET /api/v1/uploads/:id/download`             | Serves the current owner's verified CSV as an attachment using its original filename.                                                   |
 | `POST /internal/v1/attempts/:attemptId/output` | Accepts multipart `owner_id` and `file`. Registers one verified CSV output for the attempt and returns `{upload_id}`.                   |
 | `GET /internal/v1/uploads/:id?owner_id=...`    | Serves the owner's verified bytes for an executor.                                                                                      |
 
@@ -173,7 +174,8 @@ a valid UTF-8 CSV structure and is at most 10 MiB. A malformed or unfinished tra
 Reusing a key with identical bytes and filename returns the original upload if its stored bytes still match the
 recorded checksum. A changed request returns HTTP 409. Missing or corrupted bytes return HTTP 404. The internal
 routes use `Authorization: Bearer <UPLOADS_INTERNAL_TOKEN>`. The calling service supplies the owner and attempt IDs
-from its own attempt record. Public result downloads are scheduled for BE-09.
+from its own attempt record. For public downloads, Uploads derives the owner from the session cookie and verifies
+the current size and checksum. A foreign or unknown ID returns `404 RESOURCE_UNAVAILABLE`.
 
 PostgreSQL stores the checksum, size, owner, and request or attempt binding. The file directory stores the bytes.
 If metadata publication has an uncertain outcome, the service preserves the written object so retries can recover a
@@ -213,6 +215,7 @@ Workflows accepts a JSON request up to 256 KiB. The local adapter allows 257 KiB
 | `POST /api/v1/runs`                                             | Accepts `{workflow_version_id, input_upload_id, priority, request_key, forecast_id}`. Returns `201` for a new run, `200` for an identical replay, or `409 REQUEST_KEY_CONFLICT` if the request key is reused with changed launch parameters. |
 | `GET /api/v1/workflow-versions/:id/runs/by-request/:requestKey` | Restores an accepted run by request key within the session owner's workflow version.                                                                                                                                                         |
 | `GET /api/v1/runs/:id`                                          | Returns a consistent snapshot with its revision, the saved graph, block statuses, and registered file references.                                                                                                                            |
+| `GET /api/v1/runs/:id/events`                                   | Streams full versioned snapshots to the current session owner using Server-Sent Events.                                                                                                                                                      |
 | `GET /api/v1/runs/:runId/nodes/:nodeId`                         | Returns decisions, candidate configurations, the selected candidate, and actual attempts for the block.                                                                                                                                      |
 
 Both POST routes require a session cookie and matching `Origin`. A forecast lasts 10 minutes and applies to its owner,
@@ -220,11 +223,34 @@ published workflow version, input upload, and active selection profile. A new ru
 returns `409 FORECAST_STALE`. An accepted request remains replayable after expiry. Earlier local clients can still omit
 `forecast_id` or send `"local"`. Those requests select runtimes under the active profile.
 
+### Browser run updates
+
+Read `GET /api/v1/runs/:id` and open an `EventSource` for `/api/v1/runs/:id/events?after_revision=<revision>`.
+Use the Auth session cookie for both requests. For separate service origins on the same site, use
+`credentials: 'include'` with `fetch` and `withCredentials: true` with `EventSource`. The browser origin must match
+`APP_ORIGIN`; configure any reverse proxy to forward `Last-Event-ID` and flush event data as it arrives.
+
+The `run_snapshot` event carries the same JSON shape as the snapshot endpoint. Its SSE `id` equals `revision`.
+The server honors `Last-Event-ID` before `after_revision` and replays all newer recorded revisions. A stream opened
+without a cursor starts with the latest snapshot. When older history is unavailable or the cursor is ahead, a
+`resync` event carries the current snapshot and resets the cursor. Apply snapshots in increasing revision order
+for the selected run and replace the local snapshot on `resync`. Keep the last snapshot on a connection error
+and mark it stale until the stream recovers. The server sends a heartbeat comment after five seconds of inactivity.
+Close the browser's stream when leaving the run or after receiving the final status.
+
+For frontend integration, set the same exact browser `APP_ORIGIN` in Auth, Workflows, Uploads, and Runs.
+Use two provisioned accounts for acceptance. The BE-09 server integration suite exercises Save through CSV
+download, owner isolation, SSE reconnection, and the five-session metadata workload. Full acceptance also
+requires the editor to render at least 95 of 100 status changes within two seconds of server observation.
+
+For result files, open `/api/v1/uploads/<id>/download` on Uploads using an ID from `results[].upload.id`.
+The Uploads route checks the current file at download time, including for references in older snapshots.
+
 Runs pins the selection profile at launch. Selection stores the decision, candidates, and policy and tariff versions
 before queuing each attempt. PostgreSQL protects the recorded decision and its candidates from changes and deletion.
 The first block uses the uploaded file and later blocks use the actual previous output.
-When no runtime is eligible, the block records the exclusions and the run fails with `NO_ELIGIBLE_RUNTIME`. The current
-executor is the loopback adapter. The recorded runtime configuration is the selection result for use by AWS dispatch.
+When no runtime is eligible, the block records the exclusions and the run fails with `NO_ELIGIBLE_RUNTIME`. Local development uses the loopback adapter. The AWS deployment dispatches attempts using the selected
+runtime configuration when `AWS_STATE_MACHINE_ARN` and `AWS_EXECUTOR_TOKEN` are configured.
 
 Profile v1 uses synthetic USD rates and a size-based duration model. The total includes modeled block processing,
 per-runtime wait and preparation time, and workflow overhead. The preview starts with the uploaded size. After an

@@ -1,4 +1,6 @@
-import type { AcceptedRun, RunSnapshot, UploadSnapshot, WorkflowSnapshot } from './run.types';
+import type { RunUploadRTO } from '../helpers/map-upload-snapshot-to-upload-rto.helper';
+import { mapUploadSnapshotToUploadRTO } from '../helpers/map-upload-snapshot-to-upload-rto.helper';
+import type { AcceptedRun, RunSnapshot, WorkflowSnapshot } from './run.types';
 
 export interface AcceptedRunRTO {
   run_id: string;
@@ -10,7 +12,7 @@ export interface AcceptedRunRTO {
 }
 
 interface RunOutputRTO {
-  upload: UploadSnapshot;
+  upload: RunUploadRTO;
   source_attempt_id: string;
 }
 
@@ -27,7 +29,7 @@ export interface RunSnapshotRTO {
     cancel_requested_at: null;
   };
   workflow: WorkflowSnapshot;
-  input: UploadSnapshot;
+  input: RunUploadRTO;
   nodes: {
     execution_id: string;
     node_id: string;
@@ -53,19 +55,20 @@ export function mapAcceptedRunToRTO(run: AcceptedRun): AcceptedRunRTO {
   };
 }
 
-export function mapRunSnapshotToRTO({ run, nodes }: RunSnapshot): RunSnapshotRTO {
+export function mapRunSnapshotToRTO({ observedAt, run, nodes }: RunSnapshot): RunSnapshotRTO {
+  const now = Date.now();
   const results: RunOutputRTO[] = [];
   const intermediateFiles: RunOutputRTO[] = [];
   for (const [index, node] of nodes.entries()) {
     if (node.output && node.attemptId) {
       const files = index === nodes.length - 1 ? results : intermediateFiles;
-      files.push({ upload: node.output, source_attempt_id: node.attemptId });
+      files.push({ upload: mapUploadSnapshotToUploadRTO(node.output, now), source_attempt_id: node.attemptId });
     }
   }
 
   return {
     revision: run.revision,
-    observed_at: new Date().toISOString(),
+    observed_at: observedAt,
     run: {
       id: run.id,
       status: run.status,
@@ -73,22 +76,22 @@ export function mapRunSnapshotToRTO({ run, nodes }: RunSnapshot): RunSnapshotRTO
       input_upload_id: run.inputUploadId,
       policy_version_id: run.policyVersionId,
       priority: run.priority,
-      accepted_at: run.acceptedAt.toISOString(),
-      started_at: run.startedAt?.toISOString() ?? null,
-      finished_at: run.finishedAt?.toISOString() ?? null,
+      accepted_at: run.acceptedAt,
+      started_at: run.startedAt,
+      finished_at: run.finishedAt,
       error_code: run.errorCode,
       safe_error_message: run.safeErrorMessage,
       cancel_requested_at: null,
     },
     workflow: run.workflow,
-    input: run.input,
+    input: mapUploadSnapshotToUploadRTO(run.input, now),
     nodes: nodes.map((node) => ({
       execution_id: node.executionId,
       node_id: node.nodeId,
       status: node.status,
       status_reason: node.statusReason,
       current_attempt: node.attemptStartedAt ? 1 : null,
-      retry: node.retryAt ? { scheduled: true, next_at: node.retryAt.toISOString() } : null,
+      retry: node.retryAt ? { scheduled: true, next_at: node.retryAt } : null,
     })),
     results,
     intermediate_files: intermediateFiles,

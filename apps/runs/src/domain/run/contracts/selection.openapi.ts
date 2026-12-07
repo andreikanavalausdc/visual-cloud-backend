@@ -106,12 +106,12 @@ const upload = objectSchema({
   media_kind: { type: 'string', enum: ['CSV'] },
   size_bytes: positiveInt,
   decoded_pixels: nullOnly,
-  state: { type: 'string', enum: ['COMPLETE'] },
+  state: { type: 'string', enum: ['COMPLETE', 'EXPIRED'] },
   created_at: timestamp,
   expires_at: { ...timestamp, nullable: true },
   availability: objectSchema({
-    can_download: { type: 'boolean', enum: [false] },
-    reason: { type: 'string', enum: ['DOWNLOAD_NOT_AVAILABLE'] },
+    can_download: { type: 'boolean' },
+    reason: { type: 'string', nullable: true, enum: ['UPLOAD_EXPIRED', null] },
   }),
   validation: objectSchema({
     state: { type: 'string', enum: ['PASSED'] },
