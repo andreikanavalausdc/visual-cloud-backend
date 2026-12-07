@@ -2,6 +2,7 @@ import { z } from 'zod';
 
 import { runtimeDecision } from '../../selection/contracts/selection.types';
 import { nodeStatus, operation, uploadSnapshot } from './run.types';
+import { attemptMeasurements } from './run-measurements.types';
 
 export interface RunNodeParams {
   ownerId: string;
@@ -29,6 +30,7 @@ export const runNode = z.object({
       safeErrorMessage: z.string().nullable(),
       input: uploadSnapshot,
       output: uploadSnapshot.nullable(),
+      measurements: attemptMeasurements.nullable().default(null),
     })
     .nullable(),
 });

@@ -19,7 +19,9 @@ import runsApp from '../apps/runs/src/app.module.js';
 import runsDatabase from '../apps/runs/src/configs/runs-data-source.js';
 import originalRunsMigration from '../apps/runs/src/database/migrations/1796515200003-create-runs.js';
 import originalSelectionMigration from '../apps/runs/src/database/migrations/1796515200004-add-runtime-selection.js';
+import measurementRepair from '../apps/runs/src/database/migrations/1796515200009-publish-backfilled-run-measurements.js';
 import runTypes from '../apps/runs/src/domain/run/contracts/run.types.js';
+import runMeasurementsRepository from '../apps/runs/src/domain/run/repositories/run-measurements.repository.js';
 import runsRepository from '../apps/runs/src/domain/run/repositories/runs.repository.js';
 import selectionRepository from '../apps/runs/src/domain/selection/repositories/selection.repository.js';
 import runtimePredictor from '../apps/runs/src/domain/selection/services/runtime-predictor.js';
@@ -97,6 +99,16 @@ const nodeDetail = z.object({
       selection_decision_id: z.uuid().nullable(),
       input: runUpload,
       output: runUpload.nullable(),
+      measurements: z
+        .object({
+          processing_ms: z.int().nonnegative().nullable(),
+          actual_cpu_seconds: z.number().nonnegative().nullable(),
+          peak_memory_bytes: z.int().nonnegative().nullable(),
+          billed_ms: z.int().nonnegative().nullable(),
+          modeled_cost: z.string().nullable(),
+          recorded_at: z.iso.datetime(),
+        })
+        .nullable(),
     })
     .array(),
 });
@@ -115,6 +127,7 @@ const snapshot = z.object({
   input: runUpload,
   nodes: z.array(
     z.object({
+      node_id: z.uuid(),
       status: z.string(),
       current_attempt: z.int().nullable(),
       retry: z.object({ scheduled: z.literal(true), next_at: z.iso.datetime() }).nullable(),
@@ -122,6 +135,15 @@ const snapshot = z.object({
   ),
   results: fileReference.array(),
   intermediate_files: fileReference.array(),
+  measurements: z
+    .object({
+      end_to_end_ms: z.int().nonnegative().nullable(),
+      modeled_cost: z.string().nullable(),
+      allocated_idle_cost: z.string().nullable(),
+      unavailable_reason: z.string().nullable(),
+      cost_model: z.object({ id: z.uuid(), version: z.int() }).nullable(),
+    })
+    .nullable(),
 });
 
 async function* readRunEvents(
@@ -344,7 +366,7 @@ await test(
     servers.push(forward);
     const LOCAL_EXECUTOR_ORIGIN = await listen(forward);
 
-    const runs = await provision(runsDatabase.runsDataSource, 5);
+    const runs = await provision(runsDatabase.runsDataSource, 7);
     const decisions = new selectionRepository.SelectionRepository();
     const initialProfile = await runs.source.transaction((manager) => decisions.findActiveProfile(manager));
     assert.ok(initialProfile);
@@ -1024,7 +1046,11 @@ await test(
     await http.app.close();
     apps.delete(http.app);
     const selection = new selectionService.SelectionService(runs.source, decisions);
-    const repository = new runsRepository.RunsRepository(runs.source, selection);
+    const repository = new runsRepository.RunsRepository(
+      runs.source,
+      selection,
+      new runMeasurementsRepository.RunMeasurementsRepository(),
+    );
     const [exportNode] = newer.graph.nodes;
     assert.ok(exportNode);
     const saved = await repository.create(
@@ -1415,19 +1441,34 @@ await test(
           await json(unauthenticated, 401, safeError);
 
           for (const environment of ['LAMBDA', 'WORKER', 'FARGATE']) {
+            const profileId = randomUUID();
+            const costModelId = randomUUID();
             await runs.source.transaction(async (manager) => {
               await manager.query('UPDATE app.selection_profiles SET is_active = false WHERE is_active');
               await manager.query('INSERT INTO app.selection_profiles VALUES ($1, $2, true)', [
-                randomUUID(),
+                profileId,
                 {
                   ...initialProfile.definition,
-                  runtimes: initialProfile.definition.runtimes.filter((runtime) => runtime.environment === environment),
+                  costModel: {
+                    ...initialProfile.definition.costModel,
+                    id: costModelId,
+                    version: 2,
+                    includesWorkerIdle: true,
+                  },
+                  runtimes: initialProfile.definition.runtimes
+                    .filter((runtime) => runtime.environment === environment)
+                    .map((runtime) => ({
+                      ...runtime,
+                      region: 'eu-central-1',
+                      cpuUnits: runtime.environment === 'WORKER' ? 256 : runtime.cpuUnits,
+                    })),
                 },
               ]);
             });
             const request = { ...original, request_key: randomUUID(), forecast_id: undefined };
             const startIndex = stub.starts.length;
             const reads = stub.inputReads();
+            const windowStart = new Date();
             if (environment === 'WORKER') {
               stub.loseCallback();
             }
@@ -1442,6 +1483,8 @@ await test(
               Array(4).fill(environment),
             );
             assert.equal(new Set(dispatchedJobs.map((job) => job.attempt_id)).size, 4);
+            assert.equal(final.measurements?.modeled_cost, null);
+            assert.equal(final.measurements?.cost_model?.id, costModelId);
             for (const [index, job] of dispatchedJobs.entries()) {
               const execution = stub.executions.get(job.attempt_id);
               assert.ok(execution);
@@ -1450,6 +1493,118 @@ await test(
                 assert.equal(execution.status, 'RUNNING');
                 assert.equal(execution.attempts.length, 3);
                 assert.equal(execution.attempts.filter((attempt) => attempt.status === 'rejected').length, 1);
+              }
+            }
+
+            const firstNode = final.nodes[0];
+            const firstJob = dispatchedJobs[0];
+            assert.ok(firstNode && firstJob);
+            const measureFirstAttempt = async () => {
+              const details = await json(
+                await read('runs/' + run.run_id + '/nodes/' + firstNode.node_id),
+                200,
+                nodeDetail,
+              );
+              return details.attempts[0]?.measurements;
+            };
+            const before = await measureFirstAttempt();
+            assert.ok(before?.processing_ms !== null && before?.processing_ms !== undefined);
+            assert.ok(before.actual_cpu_seconds !== null);
+            assert.equal(before.peak_memory_bytes, null);
+            assert.equal(before.billed_ms, null);
+            const measurementUrl = http.origin + '/internal/v1/attempts/' + firstJob.attempt_id + '/measurements';
+            const foreignEnvironment = environment === 'LAMBDA' ? 'FARGATE' : 'LAMBDA';
+            await json(
+              await fetch(measurementUrl, {
+                method: 'POST',
+                headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+                body: JSON.stringify({ contract_version: 1, environment: foreignEnvironment, processing_ms: 20 }),
+              }),
+              404,
+              safeError,
+            );
+
+            if (environment === 'WORKER') {
+              const second = await json(await submit({ ...request, request_key: randomUUID() }), 201, acceptedRun);
+              const secondFinal = await completed(second.run_id, 200);
+              assert.equal(secondFinal.measurements?.unavailable_reason, 'WORKER_OBSERVATION_WINDOW_UNAVAILABLE');
+              const window = {
+                stateMachineArn: arn,
+                selectionProfileId: profileId,
+                startsAt: windowStart,
+                endsAt: new Date(),
+                provisionedWorkerMs: 60_000,
+              };
+              const [closed, replay] = await Promise.all([
+                repository.closeWorkerObservationWindow(window),
+                repository.closeWorkerObservationWindow(window),
+              ]);
+              assert.deepEqual(replay, closed);
+              assert.equal(closed.unallocatedIdleCost, '0.000000000');
+              const nano = (cost: string) => BigInt(cost.replace('.', ''));
+              let totalIdleNano = 0n;
+              let totalRunNano = 0n;
+              for (const runId of [run.run_id, second.run_id]) {
+                const updated = await json(await read('runs/' + runId), 200, snapshot);
+                const measurement = updated.measurements;
+                assert.ok(measurement?.modeled_cost && measurement.allocated_idle_cost);
+                const idleNano = nano(measurement.allocated_idle_cost);
+                assert.ok(idleNano > 0n);
+                totalIdleNano += idleNano;
+                totalRunNano += nano(measurement.modeled_cost);
+              }
+              assert.equal(totalIdleNano, nano(closed.idleCost));
+              assert.equal(totalRunNano, 2n * 100_000n + 30n * 60_000n);
+              await assert.rejects(repository.closeWorkerObservationWindow({ ...window, provisionedWorkerMs: 1 }));
+              const empty = await repository.closeWorkerObservationWindow({
+                ...window,
+                startsAt: new Date(windowStart.getTime() - 1500),
+                endsAt: new Date(windowStart.getTime() - 500),
+                provisionedWorkerMs: 1000,
+              });
+              assert.equal(empty.unallocatedIdleCost, empty.idleCost);
+              assert.equal(empty.idleCost, '0.000030000');
+            } else {
+              const billedMs = environment === 'LAMBDA' ? 100 : 60_000;
+              for (const job of dispatchedJobs.slice(1)) {
+                assert.ok(await repository.recordAttemptObservation({ attemptId: job.attempt_id }, { billedMs }));
+              }
+              const pending = await json(await read('runs/' + run.run_id), 200, snapshot);
+              assert.equal(pending.measurements?.modeled_cost, null);
+              const events = readRunEvents(
+                await connect(
+                  http.origin + '/api/v1/runs/' + run.run_id + '/events?after_revision=' + pending.revision,
+                ),
+              );
+              try {
+                assert.ok(
+                  await repository.recordAttemptObservation(
+                    { attemptId: firstJob.attempt_id },
+                    { billedMs, peakMemoryBytes: 0, processingMs: 123_456 },
+                  ),
+                );
+                const observed = await events.next();
+                assert.ok(!observed.done);
+                const expected = environment === 'LAMBDA' ? '0.000104800' : '0.028900000';
+                assert.equal(observed.value.snapshot.measurements?.modeled_cost, expected);
+                assert.equal(observed.value.snapshot.measurements?.allocated_idle_cost, null);
+                const after = await measureFirstAttempt();
+                assert.equal(after?.processing_ms, before.processing_ms);
+                assert.equal(after?.peak_memory_bytes, 0);
+                assert.equal(after?.billed_ms, billedMs);
+                assert.ok(
+                  await repository.recordAttemptObservation(
+                    { attemptId: firstJob.attempt_id },
+                    { billedMs: billedMs * 2, peakMemoryBytes: 256 },
+                  ),
+                );
+                assert.deepEqual(await measureFirstAttempt(), after);
+                assert.equal(
+                  (await json(await read('runs/' + run.run_id), 200, snapshot)).revision,
+                  observed.value.snapshot.revision,
+                );
+              } finally {
+                await events.return(undefined);
               }
             }
 
@@ -1463,6 +1618,50 @@ await test(
             );
             assert.deepEqual(failed.results, []);
           }
+          await awsTest.test('a stalled measurement request does not consume the callback deadline', async () => {
+            const startIndex = stub.starts.length;
+            const realFetch = globalThis.fetch;
+            const observation: { signal?: AbortSignal } = {};
+            const monitor = awsTest.mock.method(
+              globalThis,
+              'fetch',
+              (input: Parameters<typeof realFetch>[0], init?: RequestInit): Promise<Response> => {
+                const attemptId = stub.starts[startIndex]?.attempt_id;
+                if (!attemptId || input !== http.origin + '/internal/v1/attempts/' + attemptId + '/measurements') {
+                  return realFetch(input, init);
+                }
+                const signal = init?.signal;
+                assert.ok(signal);
+                observation.signal = signal;
+                return new Promise<Response>((_, reject) => {
+                  const abort = () => reject(new Error('Measurement request canceled'));
+                  signal.addEventListener('abort', abort, { once: true });
+                });
+              },
+            );
+            try {
+              const run = await json(
+                await submit({ ...original, request_key: randomUUID(), forecast_id: undefined }),
+                201,
+                acceptedRun,
+              );
+              const startDeadline = AbortSignal.timeout(5000);
+              while (!observation.signal) {
+                await wait(10, undefined, { signal: startDeadline });
+              }
+              const measurement = observation.signal;
+              const [firstJob] = stub.starts.slice(startIndex);
+              assert.ok(firstJob);
+              const deadline = AbortSignal.timeout(1000);
+              while (stub.executions.get(firstJob.attempt_id)?.status !== 'SUCCEEDED' || !measurement.aborted) {
+                await wait(10, undefined, { signal: deadline });
+              }
+              assert.equal(stub.executions.get(firstJob.attempt_id)?.callbacks, 1);
+              assert.equal((await completed(run.run_id, 200)).run.status, 'SUCCEEDED');
+            } finally {
+              monitor.mock.restore();
+            }
+          });
           await awsTest.test('Uploads 503 allows AWS polling and settles the attempt at its deadline', async () => {
             await http.app.close();
             apps.delete(http.app);
@@ -1524,6 +1723,7 @@ await test(
           .setOptions({ migrations: [originalRunsMigration.CreateRuns1796515200003] }),
       );
       const runId = randomUUID();
+      const noHistoryRunId = randomUUID();
       const executionId = randomUUID();
       const attemptId = randomUUID();
       const old = await repository.getSnapshot({ ownerId, id: saved.run.id });
@@ -1591,30 +1791,76 @@ await test(
         ],
       });
       assert.ok(previousBlocked.alternatives.every((alternative) => !alternative.launchAllowed));
+      await previous.query(
+        "UPDATE app.runs SET status = 'FAILED', finished_at = accepted_at + INTERVAL '1 second' WHERE id = $1",
+        [runId],
+      );
+      await previous.query(
+        `INSERT INTO app.runs
+           (id, owner_id, workflow_version_id, input_upload_id, request_key, priority, workflow_snapshot,
+            input_snapshot, revision, status, accepted_at, finished_at)
+         SELECT $2, owner_id, workflow_version_id, input_upload_id, $3, priority, workflow_snapshot,
+                input_snapshot, revision, status, accepted_at, finished_at
+         FROM app.runs WHERE id = $1`,
+        [runId, noHistoryRunId, randomUUID()],
+      );
+      const beforeRepair = runsDatabase.runsDataSource(config);
+      const migrations = beforeRepair.options.migrations;
+      assert.ok(Array.isArray(migrations));
+      beforeRepair.setOptions({
+        migrations: migrations.filter(
+          (migration) => migration !== measurementRepair.PublishBackfilledRunMeasurements1796515200009,
+        ),
+      });
+      await beforeRepair.initialize();
+      sources.push(beforeRepair);
+      assert.equal((await beforeRepair.runMigrations()).length, 4);
+      const beforeRepairRepository = new runsRepository.RunsRepository(
+        beforeRepair,
+        new selectionService.SelectionService(beforeRepair, decisions),
+        new runMeasurementsRepository.RunMeasurementsRepository(),
+      );
+      const backfilled = await beforeRepairRepository.getSnapshot({ ownerId, id: runId });
+      assert.equal(backfilled?.run.revision, 3);
+      assert.equal(backfilled?.measurements?.endToEndMs, 1000);
+      await beforeRepair.query('INSERT INTO app.run_snapshot_events (run_id, revision, snapshot) VALUES ($1, $2, $3)', [
+        runId,
+        backfilled.run.revision,
+        { observedAt: backfilled.observedAt, run: backfilled.run, nodes: backfilled.nodes },
+      ]);
       const upgraded = await runsDatabase.runsDataSource(config).initialize();
       sources.push(upgraded);
-      assert.equal((await upgraded.runMigrations()).length, 3);
+      assert.equal((await upgraded.runMigrations()).length, 1);
       assert.equal((await upgraded.runMigrations()).length, 0);
       const upgradedRepository = new runsRepository.RunsRepository(
         upgraded,
         new selectionService.SelectionService(upgraded, decisions),
+        new runMeasurementsRepository.RunMeasurementsRepository(),
       );
       assert.equal((await upgradedRepository.getSnapshot({ ownerId, id: runId }))?.run.policyVersionId, null);
+      assert.equal((await upgradedRepository.getSnapshot({ ownerId, id: runId }))?.measurements?.endToEndMs, 1000);
       const legacyApp = await runsApp.createRunsApp({ ...settings, ...config });
       apps.add(legacyApp);
       try {
         await legacyApp.listen(0, '127.0.0.1');
-        const url = (await legacyApp.getUrl()) + '/api/v1/runs/' + runId + '/events?after_revision=1';
-        const events = readRunEvents(await connect(url));
-        try {
-          const firstEvent = await events.next();
-          assert.ok(!firstEvent.done);
-          assert.equal(firstEvent.value.name, 'resync');
-          assert.equal(firstEvent.value.snapshot.revision, 3);
-          assert.equal(firstEvent.value.snapshot.workflow.version.id, old.run.workflowVersionId);
-          assert.deepEqual(firstEvent.value.snapshot.input.availability, { can_download: true, reason: null });
-        } finally {
-          await events.return(undefined);
+        const origin = await legacyApp.getUrl();
+        for (const [id, cursor, eventName] of [
+          [runId, 3, 'run_snapshot'],
+          [runId, 1, 'resync'],
+          [noHistoryRunId, 3, 'resync'],
+        ] satisfies [string, number, string][]) {
+          const events = readRunEvents(await connect(origin + '/api/v1/runs/' + id + '/events', cookie, cursor));
+          try {
+            const firstEvent = await events.next();
+            assert.ok(!firstEvent.done);
+            assert.equal(firstEvent.value.name, eventName);
+            assert.equal(firstEvent.value.snapshot.revision, 4);
+            assert.equal(firstEvent.value.snapshot.measurements?.end_to_end_ms, 1000);
+            assert.equal(firstEvent.value.snapshot.workflow.version.id, old.run.workflowVersionId);
+            assert.deepEqual(firstEvent.value.snapshot.input.availability, { can_download: true, reason: null });
+          } finally {
+            await events.return(undefined);
+          }
         }
       } finally {
         await legacyApp.close();

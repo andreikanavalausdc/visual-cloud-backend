@@ -5,6 +5,7 @@ import type { EntityManager } from 'typeorm';
 import { DataSource } from 'typeorm';
 import { z } from 'zod';
 
+import type { RuntimeEnvironment } from '../../selection/contracts/selection.types';
 import { SelectionService } from '../../selection/services/selection.service';
 import type { AttemptJobSource, ClaimAwsAttemptInput, DispatchableAttempt } from '../contracts/attempt-dispatch.types';
 import { attemptJobSource, awsAttemptWindowSeconds, dispatchableAttempt } from '../contracts/attempt-dispatch.types';
@@ -31,8 +32,14 @@ import {
   runSnapshot,
   storedRunSnapshot,
 } from '../contracts/run.types';
+import type {
+  CloseWorkerObservationWindowInput,
+  RecordAttemptObservationInput,
+} from '../contracts/run-measurements.types';
+import { runMeasurements } from '../contracts/run-measurements.types';
 import type { RunNode, RunNodeParams } from '../contracts/run-node.types';
 import { runNode } from '../contracts/run-node.types';
+import { RunMeasurementsRepository } from './run-measurements.repository';
 
 const acceptedColumns = `
   id, status, workflow_version_id AS "workflowVersionId", input_upload_id AS "inputUploadId",
@@ -53,6 +60,7 @@ export class RunsRepository {
   constructor(
     private readonly database: DataSource,
     private readonly selection: SelectionService,
+    private readonly measurements: RunMeasurementsRepository,
   ) {}
 
   findByRequest(params: RunRequestParams): Promise<AcceptedRun | null> {
@@ -132,6 +140,9 @@ export class RunsRepository {
         upload: snapshot.input,
         delimiter: ',',
       });
+      if (failure) {
+        await this.measurements.refreshRunMeasurement(manager, run.id);
+      }
       await this.recordSnapshot(manager, run.id);
       return { run: failure ? { ...run, status: 'FAILED' } : run, created: true };
     });
@@ -164,15 +175,17 @@ export class RunsRepository {
       `SELECT ${acceptedColumns}, revision, started_at AS "startedAt", finished_at AS "finishedAt",
               error_code AS "errorCode", safe_error_message AS "safeErrorMessage",
               workflow_snapshot AS workflow, input_snapshot AS input,
+              (SELECT measurement FROM app.run_measurements WHERE run_id = app.runs.id) AS measurements,
               (SELECT definition->'policy'->>'id' FROM app.selection_profiles WHERE id = selection_profile_id)
                 AS "policyVersionId"
        FROM app.runs WHERE id = $1 AND ($2::uuid IS NULL OR owner_id = $2)`,
       [params.id, params.ownerId ?? null],
     );
-    const [run] = storedRunSnapshot.array().parse(rows);
-    if (!run) {
+    const [row] = storedRunSnapshot.extend({ measurements: runMeasurements.nullable() }).array().parse(rows);
+    if (!row) {
       return null;
     }
+    const { measurements, ...run } = row;
 
     const executions: unknown = await manager.query(
       `SELECT node.id AS "executionId", node.node_id AS "nodeId", node.status, node.status_reason AS "statusReason",
@@ -184,7 +197,12 @@ export class RunsRepository {
        WHERE node.run_id = $1 ORDER BY node.position`,
       [run.id],
     );
-    return { observedAt: new Date().toISOString(), run, nodes: executionSnapshot.array().parse(executions) };
+    return {
+      observedAt: new Date().toISOString(),
+      run,
+      nodes: executionSnapshot.array().parse(executions),
+      measurements,
+    };
   }
 
   private async recordSnapshot(manager: EntityManager, id: string): Promise<void> {
@@ -199,8 +217,12 @@ export class RunsRepository {
     ]);
   }
 
-  async findNode(params: RunNodeParams): Promise<RunNode | null> {
-    const rows: unknown = await this.database.query(
+  findNode(params: RunNodeParams): Promise<RunNode | null> {
+    return this.database.transaction('REPEATABLE READ', (manager) => this.readNode(manager, params));
+  }
+
+  private async readNode(manager: EntityManager, params: RunNodeParams): Promise<RunNode | null> {
+    const rows: unknown = await manager.query(
       `SELECT node.run_id AS "runId", node.id AS "executionId", node.node_id AS "nodeId",
               node.operation, node.status, node.status_reason AS "statusReason",
               COALESCE(
@@ -227,7 +249,58 @@ export class RunsRepository {
        WHERE node.run_id = $1 AND node.node_id = $2 AND run.owner_id = $3`,
       [params.runId, params.nodeId, params.ownerId],
     );
-    return runNode.array().parse(rows)[0] ?? null;
+    const [node] = runNode.array().parse(rows);
+    if (node?.attempt) {
+      node.attempt.measurements = await this.measurements.readAttemptMeasurement(manager, node.attempt.id);
+    }
+    return node ?? null;
+  }
+
+  recordAttemptObservation(
+    params: { attemptId: string; environment?: RuntimeEnvironment },
+    fields: RecordAttemptObservationInput,
+  ): Promise<boolean> {
+    return this.database.transaction(async (manager) => {
+      const runId = await this.measurements.lockRunForObservation(manager, params);
+      if (!runId) {
+        return false;
+      }
+      if (await this.measurements.fillAttemptObservation(manager, params.attemptId, fields)) {
+        await this.measurements.refreshRunMeasurement(manager, runId);
+        await this.advanceMeasurementRevision(manager, runId);
+      }
+      return true;
+    });
+  }
+
+  closeWorkerObservationWindow(input: CloseWorkerObservationWindowInput): Promise<{
+    id: string;
+    idleCost: string;
+    unallocatedIdleCost: string;
+  }> {
+    return this.database.transaction(async (manager) => {
+      const { id, affectedRunIds, idleCost, unallocatedIdleCost } =
+        await this.measurements.closeWorkerObservationWindow(manager, input);
+      for (const runId of affectedRunIds) {
+        if (await this.measurements.refreshRunMeasurement(manager, runId)) {
+          await this.advanceMeasurementRevision(manager, runId);
+        }
+      }
+      return { id, idleCost, unallocatedIdleCost };
+    });
+  }
+
+  private async advanceMeasurementRevision(manager: EntityManager, runId: string): Promise<void> {
+    const rows: unknown = await manager.query(
+      `WITH changed AS (
+         UPDATE app.runs SET revision = revision + 1 WHERE id = $1 AND finished_at IS NOT NULL RETURNING id
+       )
+       SELECT id FROM changed`,
+      [runId],
+    );
+    if (idRow.parse(rows).length > 0) {
+      await this.recordSnapshot(manager, runId);
+    }
   }
 
   claimAttempt(): Promise<DispatchableAttempt | null> {
@@ -278,8 +351,31 @@ export class RunsRepository {
     });
   }
 
-  async claimAwsAttempt(input: ClaimAwsAttemptInput): Promise<AttemptJobSource | null> {
-    const rows: unknown = await this.database.query(
+  claimAwsAttempt(input: ClaimAwsAttemptInput): Promise<AttemptJobSource | null> {
+    return this.database.transaction(async (manager) => {
+      if (input.environment === 'WORKER') {
+        const pools: unknown = await manager.query(
+          `SELECT run.aws_state_machine_arn AS arn FROM app.task_attempts AS attempt
+           JOIN app.node_executions AS node ON node.id = attempt.execution_id
+           JOIN app.runs AS run ON run.id = node.run_id
+           WHERE attempt.id = $1 AND run.aws_state_machine_arn IS NOT NULL`,
+          [input.id],
+        );
+        const [pool] = z.object({ arn: z.string() }).array().parse(pools);
+        if (!pool) {
+          return null;
+        }
+        await this.measurements.lockWorkerPool(manager, pool.arn);
+      }
+      return this.claimAwsAttemptInTransaction(manager, input);
+    });
+  }
+
+  private async claimAwsAttemptInTransaction(
+    manager: EntityManager,
+    input: ClaimAwsAttemptInput,
+  ): Promise<AttemptJobSource | null> {
+    const rows: unknown = await manager.query(
       `WITH claimed AS (
          UPDATE app.task_attempts AS attempt SET aws_claimed_at = clock_timestamp()
          FROM app.node_executions AS node, app.runs AS run
@@ -322,18 +418,25 @@ export class RunsRepository {
     });
   }
 
-  completeAttempt(attempt: ClaimedAttempt, result: CompletedAttempt, outputDelimiter: CsvDelimiter): Promise<void> {
+  completeAttempt(
+    attempt: DispatchableAttempt,
+    result: CompletedAttempt,
+    outputDelimiter: CsvDelimiter,
+  ): Promise<void> {
     return this.database.transaction(async (manager) => {
       if (!(await this.lockClaim(manager, attempt))) {
         return;
       }
 
+      await manager.query('SELECT id FROM app.runs WHERE id = $1 FOR UPDATE', [attempt.runId]);
       const succeeded = result.outcome === 'SUCCEEDED';
-      await manager.query(`UPDATE app.task_attempts SET status = $2, finished_at = NOW(), output = $3 WHERE id = $1`, [
-        attempt.id,
-        result.outcome,
-        succeeded ? result.output : null,
-      ]);
+      await manager.query(
+        `UPDATE app.task_attempts SET status = $2, finished_at = clock_timestamp(), output = $3 WHERE id = $1`,
+        [attempt.id, result.outcome, succeeded ? result.output : null],
+      );
+      if (attempt.stateMachineArn) {
+        await this.measurements.ensureAttemptMeasurement(manager, attempt.id);
+      }
       await manager.query(`UPDATE app.node_executions SET status = $2, status_reason = $3 WHERE id = $1`, [
         attempt.executionId,
         result.outcome,
@@ -345,6 +448,7 @@ export class RunsRepository {
 
       if (!succeeded) {
         await this.failRun(manager, attempt, result);
+        await this.measurements.refreshRunMeasurement(manager, attempt.runId);
         await this.recordSnapshot(manager, attempt.runId);
         return;
       }
@@ -372,10 +476,11 @@ export class RunsRepository {
         }
       } else {
         await manager.query(
-          `UPDATE app.runs SET status = 'SUCCEEDED', finished_at = NOW(), revision = revision + 1 WHERE id = $1`,
+          `UPDATE app.runs SET status = 'SUCCEEDED', finished_at = clock_timestamp(), revision = revision + 1 WHERE id = $1`,
           [attempt.runId],
         );
       }
+      await this.measurements.refreshRunMeasurement(manager, attempt.runId);
       await this.recordSnapshot(manager, attempt.runId);
     });
   }
@@ -408,7 +513,7 @@ export class RunsRepository {
       [params.runId, params.position],
     );
     await manager.query(
-      `UPDATE app.runs SET status = 'FAILED', finished_at = NOW(), error_code = $2, safe_error_message = $3,
+      `UPDATE app.runs SET status = 'FAILED', finished_at = clock_timestamp(), error_code = $2, safe_error_message = $3,
                            revision = revision + 1 WHERE id = $1`,
       [params.runId, error.code, error.message],
     );

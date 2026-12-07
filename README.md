@@ -283,3 +283,64 @@ Runs pins the state machine ARN when it accepts a run and stores the selected en
 Delivery uses a Standard execution named by the attempt UUID. The private claim endpoint issues the CSV job
 once, to the selected environment. Runs verifies the output registered in Uploads and can use it even if the
 Step Functions callback was lost. Runs created before AWS was enabled keep local delivery.
+
+### Measurements and modeled cost
+
+`GET /api/v1/runs/:id` and the run's SSE snapshots include `measurements` after completion. The node details endpoint
+includes the observations for each attempt. Missing fields are `null`. Partial import fills empty fields and preserves
+recorded values, including zero. After completion, a supplement creates a new revision that can be replayed over SSE.
+
+Run duration is server time from acceptance to completion. The executor measures attempt processing from input
+retrieval through output registration. CPU seconds use the process CPU delta during CSV computation. Peak memory and
+billed duration are imported when supported by provider evidence. The AWS executor runbook explains correlation.
+
+Charges use allocated CPU and memory from the selected configuration and the tariff version pinned to the run.
+Lambda and Fargate require the observed billed duration. Worker active cost uses measured processing time. Model v2
+also charges a share of the Worker pool's idle cost and one overhead charge per run. Each attempt includes the
+configured dispatch charge. The supplied tariffs are synthetic USD. The calculation uses modeled charges and excludes
+storage, transfer, logging and hosting. Existing model v1 runs retain their original scope, which excludes Worker idle.
+
+To supplement a dispatched attempt, put the observation in a JSON file and run the importer with the Runs database
+settings. Include only fields supported by evidence. The same import can be replayed.
+
+```json
+{
+  "kind": "attempt",
+  "attempt_id": "f70e126a-e63a-4f69-8e04-4a119c04a927",
+  "measurement": {
+    "processing_ms": 32,
+    "actual_cpu_microseconds": 5200,
+    "peak_memory_bytes": 78643200,
+    "billed_ms": 100
+  }
+}
+```
+
+```bash
+npx nx run runs:build
+node --env-file=envs/.env.runs dist/apps/runs/tools/runs/record-measurements.js observation.json
+```
+
+For Worker accounting, use a dedicated Worker pool per state machine ARN. Submit a complete, elapsed window
+with observed `provisioned_worker_ms` summed across active replicas. Each affected run must be terminal,
+and all its claimed Worker attempts must fall within that window and have processing observations under the same rates.
+Use nonoverlapping windows. The importer deducts active processing time from provisioned time, prices the remainder,
+and allocates it in proportion to measured processing time. It assigns any fractional nano-unit residual
+deterministically. A window with no work retains the entire idle charge as unallocated infrastructure cost. A
+run's `modeled_cost` already includes its `allocated_idle_cost`.
+
+```json
+{
+  "kind": "worker_window",
+  "window": {
+    "state_machine_arn": "arn:aws:states:eu-central-1:123456789012:stateMachine:visual-cloud-attempts",
+    "selection_profile_id": "40cd3a08-785a-4c0f-b321-431f08fa9d9a",
+    "starts_at": "2026-12-07T10:00:00.000Z",
+    "ends_at": "2026-12-07T10:05:00.000Z",
+    "provisioned_worker_ms": 300000
+  }
+}
+```
+
+Use the selection profile ID printed by `activate-aws-profile.js` for the Worker pool. Reimporting an identical
+window returns its existing ID and cost.

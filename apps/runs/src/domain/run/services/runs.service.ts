@@ -3,7 +3,7 @@ import { Inject, Injectable } from '@nestjs/common';
 import type { RunsEnvironment } from '../../../configs/schema.config';
 import { RUNS_SETTINGS } from '../../../configs/schema.config';
 import { RunClients } from '../../../modules/run-clients/services/run-clients.service';
-import type { ForecastSet } from '../../selection/contracts/selection.types';
+import type { ForecastSet, RuntimeEnvironment } from '../../selection/contracts/selection.types';
 import { SelectionService } from '../../selection/services/selection.service';
 import type { AttemptJobSource, ClaimAwsAttemptInput } from '../contracts/attempt-dispatch.types';
 import type {
@@ -17,6 +17,7 @@ import type {
   RunSnapshot,
   SessionCredentials,
 } from '../contracts/run.types';
+import type { RecordAttemptObservationInput } from '../contracts/run-measurements.types';
 import type { RunNode, RunNodeParams } from '../contracts/run-node.types';
 import { RunRequestKeyConflictError, RunUnavailableError } from '../exceptions/run.error';
 import { RunsRepository } from '../repositories/runs.repository';
@@ -75,6 +76,13 @@ export class RunsService {
 
   claimAwsAttempt(input: ClaimAwsAttemptInput): Promise<AttemptJobSource | null> {
     return this.repository.claimAwsAttempt(input);
+  }
+
+  recordExecutorObservation(
+    params: { attemptId: string; environment: RuntimeEnvironment },
+    input: RecordAttemptObservationInput,
+  ): Promise<boolean> {
+    return this.repository.recordAttemptObservation(params, input);
   }
 
   async forecast(

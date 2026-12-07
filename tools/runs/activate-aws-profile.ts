@@ -33,6 +33,15 @@ async function main(): Promise<void> {
         id: randomUUID(),
         definition: {
           ...baseline.definition,
+          costModel: {
+            ...baseline.definition.costModel,
+            id: '16707cf1-7f6a-4f20-8d46-000000000022',
+            version: 2,
+            includesWorkerIdle: true,
+            accountingScope:
+              'Synthetic rates for observed compute, dispatch, run overhead and accounted Worker idle. ' +
+              'Storage, transfer, logging and hosting are outside this model.',
+          },
           policy: {
             ...baseline.definition.policy,
             id: randomUUID(),

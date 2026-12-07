@@ -1,6 +1,8 @@
 import type { RunUploadRTO } from '../helpers/map-upload-snapshot-to-upload-rto.helper';
 import { mapUploadSnapshotToUploadRTO } from '../helpers/map-upload-snapshot-to-upload-rto.helper';
 import type { AcceptedRun, RunSnapshot, WorkflowSnapshot } from './run.types';
+import type { RunMeasurementsRTO } from './run-measurements.rto';
+import { mapRunMeasurementsToRTO } from './run-measurements.rto';
 
 export interface AcceptedRunRTO {
   run_id: string;
@@ -40,7 +42,7 @@ export interface RunSnapshotRTO {
   }[];
   results: RunOutputRTO[];
   intermediate_files: RunOutputRTO[];
-  measurements: null;
+  measurements: RunMeasurementsRTO | null;
   capabilities: { can_cancel: false; can_run_again: true };
 }
 
@@ -55,7 +57,7 @@ export function mapAcceptedRunToRTO(run: AcceptedRun): AcceptedRunRTO {
   };
 }
 
-export function mapRunSnapshotToRTO({ observedAt, run, nodes }: RunSnapshot): RunSnapshotRTO {
+export function mapRunSnapshotToRTO({ observedAt, run, nodes, measurements }: RunSnapshot): RunSnapshotRTO {
   const now = Date.now();
   const results: RunOutputRTO[] = [];
   const intermediateFiles: RunOutputRTO[] = [];
@@ -95,7 +97,7 @@ export function mapRunSnapshotToRTO({ observedAt, run, nodes }: RunSnapshot): Ru
     })),
     results,
     intermediate_files: intermediateFiles,
-    measurements: null,
+    measurements: measurements && mapRunMeasurementsToRTO(measurements),
     capabilities: { can_cancel: false, can_run_again: true },
   };
 }

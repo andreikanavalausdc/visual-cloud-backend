@@ -2,8 +2,10 @@ import { z } from 'zod';
 
 import type { CreateRunSnapshot, Operation, UploadSnapshot } from '../../run/contracts/run.types';
 import { operation, runPriority } from '../../run/contracts/run.types';
+import { costModelVersion, predictedCostPattern } from './cost-model.types';
 
 export const runtimeEnvironment = z.enum(['WORKER', 'LAMBDA', 'FARGATE']);
+export type RuntimeEnvironment = z.infer<typeof runtimeEnvironment>;
 const version = z.object({ id: z.uuid(), version: z.int().positive() });
 const runtimeConfiguration = version.extend({
   environment: runtimeEnvironment,
@@ -27,11 +29,9 @@ export const selectionProfile = z.object({
       operationFactors: z.record(operation.shape.code, z.number().positive()),
       fallbackOrder: runtimeEnvironment.array(),
     }),
-    costModel: version.extend({
-      currency: z.string().regex(/^[A-Z]{3}$/),
-      rateDate: z.iso.date(),
-      accountingScope: z.string().min(1),
+    costModel: costModelVersion.extend({
       runOverheadNano: nonnegativeInt,
+      includesWorkerIdle: z.boolean().optional(),
     }),
     runtimes: runtimeConfiguration
       .extend({
@@ -65,7 +65,7 @@ export type SelectionProfile = z.infer<typeof selectionProfile>;
 export type RunPriority = z.infer<typeof runPriority>;
 
 export const evidence = z.enum(['MEASURED', 'LIMITED', 'UNAVAILABLE']);
-export const predictedCostPattern = /^\d+\.\d{9}$/;
+export { predictedCostPattern } from './cost-model.types';
 const money = z.string().regex(predictedCostPattern);
 export const forecastBlockReason = z.enum(['NO_ELIGIBLE_RUNTIME', 'FORECAST_UNAVAILABLE']);
 export const exclusionReason = z.enum(['OPERATION_UNSUPPORTED', 'INPUT_TOO_LARGE', 'TIMEOUT_EXCEEDED']);
@@ -89,7 +89,7 @@ export const runtimeDecision = z.object({
   attempt: positiveInt,
   inputUploadId: z.uuid(),
   policyVersion: version,
-  costModel: selectionProfile.shape.definition.shape.costModel.omit({ runOverheadNano: true }),
+  costModel: costModelVersion,
   createdAt: z.iso.datetime(),
   sealedAt: z.iso.datetime(),
   selectedCandidateId: z.uuid().nullable(),

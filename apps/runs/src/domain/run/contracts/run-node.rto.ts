@@ -1,6 +1,8 @@
 import type { RunUploadRTO } from '../helpers/map-upload-snapshot-to-upload-rto.helper';
 import { mapUploadSnapshotToUploadRTO } from '../helpers/map-upload-snapshot-to-upload-rto.helper';
 import type { Operation } from './run.types';
+import type { AttemptMeasurementsRTO, CostModelRTO } from './run-measurements.rto';
+import { mapAttemptMeasurementsToRTO, mapCostModelVersionToRTO } from './run-measurements.rto';
 import type { RunNode } from './run-node.types';
 
 export interface RunNodeRTO {
@@ -55,16 +57,8 @@ export interface RunNodeRTO {
     safe_error_message: string | null;
     input: RunUploadRTO;
     output: RunUploadRTO | null;
-    measurements: null;
+    measurements: AttemptMeasurementsRTO | null;
   }[];
-}
-
-interface CostModelRTO {
-  id: string;
-  version: number;
-  currency: string;
-  rate_date: string;
-  accounting_scope: string;
 }
 
 export function mapRunNodeToRTO(node: RunNode): RunNodeRTO {
@@ -105,13 +99,7 @@ export function mapRunNodeToRTO(node: RunNode): RunNodeRTO {
           exclusion_reason: candidate.exclusionReason,
           predicted_ms: candidate.predictedMs,
           predicted_cost: candidate.predictedCost,
-          cost_model: {
-            id: decision.costModel.id,
-            version: decision.costModel.version,
-            currency: decision.costModel.currency,
-            rate_date: decision.costModel.rateDate,
-            accounting_scope: decision.costModel.accountingScope,
-          },
+          cost_model: mapCostModelVersionToRTO(decision.costModel),
           evidence_level: candidate.evidenceLevel,
           uncertainty_note: candidate.uncertaintyNote,
           observation_id: candidate.observationId,
@@ -134,7 +122,7 @@ export function mapRunNodeToRTO(node: RunNode): RunNodeRTO {
             safe_error_message: attempt.safeErrorMessage,
             input: mapUploadSnapshotToUploadRTO(attempt.input, now),
             output: attempt.output && mapUploadSnapshotToUploadRTO(attempt.output, now),
-            measurements: null,
+            measurements: attempt.measurements && mapAttemptMeasurementsToRTO(attempt.measurements),
           },
         ]
       : [],

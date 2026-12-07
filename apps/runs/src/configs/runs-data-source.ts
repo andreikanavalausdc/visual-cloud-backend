@@ -7,6 +7,8 @@ import { AddRuntimeSelection1796515200004 } from '../database/migrations/1796515
 import { SealSelectionDecisions1796515200005 } from '../database/migrations/1796515200005-seal-selection-decisions';
 import { AddAwsAttemptDelivery1796515200006 } from '../database/migrations/1796515200006-add-aws-attempt-delivery';
 import { AddRunSnapshotEvents1796515200007 } from '../database/migrations/1796515200007-add-run-snapshot-events';
+import { AddRunMeasurements1796515200008 } from '../database/migrations/1796515200008-add-run-measurements';
+import { PublishBackfilledRunMeasurements1796515200009 } from '../database/migrations/1796515200009-publish-backfilled-run-measurements';
 
 export function runsDataSource(settings: DatabaseEnvironment): DataSource {
   return new DataSource({
@@ -18,6 +20,8 @@ export function runsDataSource(settings: DatabaseEnvironment): DataSource {
       SealSelectionDecisions1796515200005,
       AddAwsAttemptDelivery1796515200006,
       AddRunSnapshotEvents1796515200007,
+      AddRunMeasurements1796515200008,
+      PublishBackfilledRunMeasurements1796515200009,
     ],
     migrationsTableName: 'runs_migrations',
     synchronize: false,

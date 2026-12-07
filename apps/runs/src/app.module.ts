@@ -13,6 +13,7 @@ import type { RunsEnvironment } from './configs/schema.config';
 import { RUNS_SETTINGS } from './configs/schema.config';
 import { InternalAwsAttemptsController } from './domain/run/controllers/internal-aws-attempts.controller';
 import { RunsController } from './domain/run/controllers/runs.controller';
+import { RunMeasurementsRepository } from './domain/run/repositories/run-measurements.repository';
 import { RunsRepository } from './domain/run/repositories/runs.repository';
 import { RunDeliveryService } from './domain/run/services/run-delivery.service';
 import { RunsService } from './domain/run/services/runs.service';
@@ -38,6 +39,7 @@ export async function createRunsApp(settings: RunsEnvironment): Promise<NestExpr
         RunClients,
         StepFunctionsService,
         RunsRepository,
+        RunMeasurementsRepository,
         RunsService,
         SelectionRepository,
         SelectionService,

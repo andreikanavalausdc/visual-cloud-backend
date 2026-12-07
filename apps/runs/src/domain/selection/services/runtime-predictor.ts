@@ -1,4 +1,5 @@
 import type { Operation } from '../../run/contracts/run.types';
+import { computeCostNano } from '../../run/helpers/calculate-runtime-cost.helper';
 import type {
   DecisionCandidate,
   ForecastAlternative,
@@ -96,12 +97,7 @@ function estimateRuntime(definition: Definition, runtime: Runtime, operation: Op
       sampleCount: matching?.sampleCount ?? 0,
     };
   }
-  const allocatedNano =
-    BigInt(processingMs) *
-    (BigInt(runtime.cpuUnits ?? 0) * BigInt(runtime.cpuSecondNano) +
-      BigInt(runtime.memoryMib) * BigInt(runtime.memoryGibSecondNano));
-  const denominator = 1_024_000n;
-  const costNano = (allocatedNano + denominator / 2n) / denominator + BigInt(runtime.requestNano);
+  const costNano = computeCostNano(runtime, processingMs) + BigInt(runtime.requestNano);
   return {
     runtimeConfiguration,
     eligible: true,

@@ -1,5 +1,7 @@
 import { z } from 'zod';
 
+import { runMeasurements } from './run-measurements.types';
+
 export const resourceId = z.uuid().transform((id) => id.toLowerCase());
 export const runPriority = z.enum(['BALANCED', 'FASTEST', 'CHEAPEST']);
 export const runStatus = z.enum(['ACCEPTED', 'RUNNING', 'SUCCEEDED', 'FAILED']);
@@ -133,6 +135,7 @@ export const runSnapshot = z.object({
   observedAt: z.iso.datetime(),
   run: storedRunSnapshot,
   nodes: executionSnapshot.array(),
+  measurements: runMeasurements.nullable().default(null),
 });
 export type RunSnapshot = z.infer<typeof runSnapshot>;
 

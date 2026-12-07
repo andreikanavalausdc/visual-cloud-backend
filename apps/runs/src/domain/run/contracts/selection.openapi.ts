@@ -9,6 +9,7 @@ import {
 } from '../../selection/contracts/selection.types';
 import type { ForecastSetRTO } from './forecast.rto';
 import { nodeStatus, operation, runPriority } from './run.types';
+import type { AttemptMeasurementsRTO } from './run-measurements.rto';
 import type { RunNodeRTO } from './run-node.rto';
 import { runNode } from './run-node.types';
 
@@ -63,6 +64,17 @@ const costModel = objectSchema({
   rate_date: date,
   accounting_scope: { type: 'string' },
 });
+
+const attemptMeasurements = objectSchema({
+  processing_ms: { ...nonnegativeInt, nullable: true },
+  actual_cpu_seconds: { type: 'number', minimum: 0, nullable: true },
+  peak_memory_bytes: { ...nonnegativeInt, nullable: true },
+  billed_ms: { ...nonnegativeInt, nullable: true },
+  modeled_cost: nullableCost,
+  cost_model: { ...costModel, nullable: true },
+  unavailable_reason: nullableText,
+  recorded_at: timestamp,
+} satisfies Record<keyof AttemptMeasurementsRTO, SchemaObject>);
 
 const candidate = objectSchema({
   id: uuid,
@@ -131,7 +143,7 @@ const attempt = objectSchema({
   safe_error_message: nullableText,
   input: upload,
   output: { ...upload, nullable: true },
-  measurements: nullOnly,
+  measurements: { ...attemptMeasurements, nullable: true },
 } satisfies Record<keyof RunNodeRTO['attempts'][number], SchemaObject>);
 
 export const runNodeOpenApiSchema = objectSchema({
