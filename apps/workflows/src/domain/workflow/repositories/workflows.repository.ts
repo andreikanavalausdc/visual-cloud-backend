@@ -5,13 +5,12 @@ import type { EntityManager } from 'typeorm';
 import { DataSource } from 'typeorm';
 import { z } from 'zod';
 
+import type { SaveWorkflowInput } from '../contracts/inputs/save-workflow.input';
+import type { ListWorkflowsParams, OwnerResourceParams } from '../contracts/params/workflow.params';
+import type { SaveWorkflowResult } from '../contracts/results/save-workflow.result';
+import type { SavedWorkflowVersionResult } from '../contracts/results/saved-workflow-version.result';
 import type {
-  ListWorkflowsParams,
   OperationVersion,
-  OwnerResourceParams,
-  SavedVersion,
-  SaveWorkflowInput,
-  SaveWorkflowResult,
   Workflow,
   WorkflowGraph,
   WorkflowListItem,
@@ -367,7 +366,7 @@ export class WorkflowsRepository {
     return row ? mapListItem(row) : null;
   }
 
-  async findPublishedVersion(params: OwnerResourceParams): Promise<SavedVersion | null> {
+  async findPublishedVersion(params: OwnerResourceParams): Promise<SavedWorkflowVersionResult | null> {
     const version = await findVersion(this.database.manager, params);
     if (version === null) {
       return null;

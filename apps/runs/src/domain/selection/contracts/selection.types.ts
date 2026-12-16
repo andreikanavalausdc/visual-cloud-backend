@@ -1,7 +1,10 @@
 import { z } from 'zod';
 
-import type { CreateRunSnapshot, Operation, UploadSnapshot } from '../../run/contracts/run.types';
-import { operation, runPriority } from '../../run/contracts/run.types';
+import type { CreateRunSnapshot } from '../../run/contracts/inputs/create-run.input';
+import type { Operation } from '../../run/contracts/operation.types';
+import { operation } from '../../run/contracts/operation.types';
+import { runPriority } from '../../run/contracts/run-status.types';
+import type { UploadSnapshot } from '../../run/contracts/source-snapshots';
 import { costModelVersion, predictedCostPattern } from './cost-model.types';
 
 export const runtimeEnvironment = z.enum(['WORKER', 'LAMBDA', 'FARGATE']);

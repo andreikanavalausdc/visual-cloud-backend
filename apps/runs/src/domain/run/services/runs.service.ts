@@ -2,25 +2,20 @@ import { Inject, Injectable } from '@nestjs/common';
 
 import type { RunsEnvironment } from '../../../configs/schema.config';
 import { RUNS_SETTINGS } from '../../../configs/schema.config';
-import { RunClients } from '../../../modules/run-clients/services/run-clients.service';
+import { UploadsClient } from '../../../modules/run-clients/services/uploads.client';
+import { WorkflowsClient } from '../../../modules/run-clients/services/workflows.client';
 import type { ForecastSet, RuntimeEnvironment } from '../../selection/contracts/selection.types';
 import { SelectionService } from '../../selection/services/selection.service';
 import type { AttemptJobSource, ClaimAwsAttemptInput } from '../contracts/attempt-dispatch.types';
-import type {
-  AcceptedRun,
-  CreateRunInput,
-  CreateRunSnapshot,
-  PublishedWorkflow,
-  RunEventsParams,
-  RunParams,
-  RunRequestParams,
-  RunSnapshot,
-  SessionCredentials,
-} from '../contracts/run.types';
-import type { RecordAttemptObservationInput } from '../contracts/run-measurements.types';
+import type { CreateRunInput, CreateRunSnapshot } from '../contracts/inputs/create-run.input';
+import type { RecordAttemptObservationInput } from '../contracts/inputs/run-measurement.input';
+import type { RunEventsParams, RunParams, RunRequestParams, SessionCredentials } from '../contracts/params/run.params';
 import type { RunNode, RunNodeParams } from '../contracts/run-node.types';
+import type { AcceptedRun, RunSnapshot } from '../contracts/run-snapshot.schema';
+import type { PublishedWorkflow } from '../contracts/source-snapshots';
 import { RunRequestKeyConflictError, RunUnavailableError } from '../exceptions/run.error';
 import { RunsRepository } from '../repositories/runs.repository';
+import { RunExecutionService } from './run-execution.service';
 
 function matchRequest(run: AcceptedRun, input: CreateRunInput): void {
   if (
@@ -69,7 +64,9 @@ function executionOrder(workflow: PublishedWorkflow): CreateRunSnapshot['steps']
 export class RunsService {
   constructor(
     private readonly repository: RunsRepository,
-    private readonly clients: RunClients,
+    private readonly execution: RunExecutionService,
+    private readonly workflows: WorkflowsClient,
+    private readonly uploads: UploadsClient,
     private readonly selection: SelectionService,
     @Inject(RUNS_SETTINGS) private readonly settings: RunsEnvironment,
   ) {}
@@ -90,8 +87,8 @@ export class RunsService {
     session: SessionCredentials,
   ): Promise<ForecastSet> {
     const [workflow, upload] = await Promise.all([
-      this.clients.readWorkflow(params.workflowVersionId, session),
-      this.clients.readRunInput(params),
+      this.workflows.readWorkflow(params.workflowVersionId, session),
+      this.uploads.readRunInput(params),
     ]);
     return this.selection.forecast({
       ownerId: params.ownerId,
@@ -109,13 +106,13 @@ export class RunsService {
     }
 
     const [workflow, upload] = await Promise.all([
-      this.clients.readWorkflow(input.workflowVersionId, session),
-      this.clients.readRunInput(input),
+      this.workflows.readWorkflow(input.workflowVersionId, session),
+      this.uploads.readRunInput(input),
     ]);
-    const result = await this.repository.create(
+    const result = await this.execution.start(
       input,
       { workflow: workflow.snapshot, input: upload, steps: executionOrder(workflow) },
-      { stateMachineArn: this.settings.AWS_STATE_MACHINE_ARN },
+      this.settings.AWS_STATE_MACHINE_ARN,
     );
     matchRequest(result.run, input);
     return result;

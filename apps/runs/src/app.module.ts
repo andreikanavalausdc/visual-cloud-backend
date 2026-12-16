@@ -12,15 +12,19 @@ import { runsDataSource } from './configs/runs-data-source';
 import type { RunsEnvironment } from './configs/schema.config';
 import { RUNS_SETTINGS } from './configs/schema.config';
 import { InternalAwsAttemptsController } from './domain/run/controllers/internal-aws-attempts.controller';
+import { RunEventsStream } from './domain/run/controllers/run-events-stream';
 import { RunsController } from './domain/run/controllers/runs.controller';
 import { RunMeasurementsRepository } from './domain/run/repositories/run-measurements.repository';
 import { RunsRepository } from './domain/run/repositories/runs.repository';
 import { RunDeliveryService } from './domain/run/services/run-delivery.service';
+import { RunExecutionService } from './domain/run/services/run-execution.service';
 import { RunsService } from './domain/run/services/runs.service';
 import { SelectionRepository } from './domain/selection/repositories/selection.repository';
 import { SelectionService } from './domain/selection/services/selection.service';
-import { RunClients } from './modules/run-clients/services/run-clients.service';
+import { AttemptDeliveryClient } from './modules/run-clients/services/attempt-delivery.client';
 import { StepFunctionsService } from './modules/run-clients/services/step-functions.service';
+import { UploadsClient } from './modules/run-clients/services/uploads.client';
+import { WorkflowsClient } from './modules/run-clients/services/workflows.client';
 
 @Module({})
 class AppModule {}
@@ -36,14 +40,18 @@ export async function createRunsApp(settings: RunsEnvironment): Promise<NestExpr
         { provide: DataSource, useFactory: () => runsDataSource(settings).initialize() },
         AuthClient,
         DatabaseShutdown,
-        RunClients,
+        AttemptDeliveryClient,
+        UploadsClient,
+        WorkflowsClient,
         StepFunctionsService,
         RunsRepository,
         RunMeasurementsRepository,
         RunsService,
+        RunEventsStream,
         SelectionRepository,
         SelectionService,
         RunDeliveryService,
+        RunExecutionService,
       ],
     },
     settings.APP_ORIGIN,

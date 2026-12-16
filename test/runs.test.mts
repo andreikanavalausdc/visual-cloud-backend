@@ -20,9 +20,13 @@ import runsDatabase from '../apps/runs/src/configs/runs-data-source.js';
 import originalRunsMigration from '../apps/runs/src/database/migrations/1796515200003-create-runs.js';
 import originalSelectionMigration from '../apps/runs/src/database/migrations/1796515200004-add-runtime-selection.js';
 import measurementRepair from '../apps/runs/src/database/migrations/1796515200009-publish-backfilled-run-measurements.js';
-import runTypes from '../apps/runs/src/domain/run/contracts/run.types.js';
+import operationTypes from '../apps/runs/src/domain/run/contracts/operation.types.js';
+import runSnapshots from '../apps/runs/src/domain/run/contracts/run-snapshot.schema.js';
+import runStatus from '../apps/runs/src/domain/run/contracts/run-status.types.js';
+import sourceSnapshots from '../apps/runs/src/domain/run/contracts/source-snapshots.js';
 import runMeasurementsRepository from '../apps/runs/src/domain/run/repositories/run-measurements.repository.js';
 import runsRepository from '../apps/runs/src/domain/run/repositories/runs.repository.js';
+import runExecution from '../apps/runs/src/domain/run/services/run-execution.service.js';
 import selectionRepository from '../apps/runs/src/domain/selection/repositories/selection.repository.js';
 import runtimePredictor from '../apps/runs/src/domain/selection/services/runtime-predictor.js';
 import selectionService from '../apps/runs/src/domain/selection/services/selection.service.js';
@@ -42,7 +46,7 @@ import researchReport from '../tools/runs/research/research-report.js';
 import researchStore from '../tools/runs/research/research-store.js';
 import { stepFunctionsStub } from './step-functions-stub.mjs';
 
-const { uploadSnapshot } = runTypes;
+const { uploadSnapshot } = sourceSnapshots;
 const acceptedRun = z.object({ run_id: z.uuid(), workflow_version_id: z.uuid() });
 const runUpload = uploadSnapshot.omit({ availability: true, state: true }).and(
   z.discriminatedUnion('state', [
@@ -128,7 +132,7 @@ const snapshot = z.object({
     started_at: z.iso.datetime().nullable(),
     finished_at: z.iso.datetime().nullable(),
   }),
-  workflow: runTypes.workflowSnapshot,
+  workflow: sourceSnapshots.workflowSnapshot,
   input: runUpload,
   nodes: z.array(
     z.object({
@@ -459,7 +463,7 @@ await test(
     const published = z.object({
       workflow: z.object({ id: z.uuid() }),
       version: z.object({ id: z.uuid(), version: z.int().positive() }),
-      graph: runTypes.workflowGraph,
+      graph: sourceSnapshots.workflowGraph,
     });
     const version = await json(
       await fetch(WORKFLOWS_ORIGIN + '/api/v1/workflows', {
@@ -724,6 +728,12 @@ await test(
         assert.equal((await json(denied, 404, safeError)).error.code, 'RESOURCE_UNAVAILABLE');
         assert.doesNotMatch(denied.headers.get('content-type') ?? '', /event-stream/);
       }
+      const streamHead = await fetch(eventsPath(first.run_id), { method: 'HEAD', headers });
+      assert.equal(streamHead.status, 200);
+      assert.match(streamHead.headers.get('content-type') ?? '', /^text\/event-stream/);
+      assert.equal(streamHead.headers.get('cache-control'), 'no-store, no-transform');
+      assert.equal(await streamHead.text(), '');
+
       const [file] = success.results;
       assert.ok(file);
       const requestDownload = (id: string, session: string) =>
@@ -765,7 +775,7 @@ await test(
       const [result] = success.results;
       assert.ok(result);
       const [event] = z
-        .object({ snapshot: runTypes.runSnapshot })
+        .object({ snapshot: runSnapshots.runSnapshot })
         .array()
         .parse(
           await runs.source.query('SELECT snapshot FROM app.run_snapshot_events WHERE run_id = $1 AND revision = $2', [
@@ -1053,12 +1063,12 @@ await test(
     const selection = new selectionService.SelectionService(runs.source, decisions);
     const repository = new runsRepository.RunsRepository(
       runs.source,
-      selection,
       new runMeasurementsRepository.RunMeasurementsRepository(),
     );
+    const execution = new runExecution.RunExecutionService(repository, selection);
     const [exportNode] = newer.graph.nodes;
     assert.ok(exportNode);
-    const saved = await repository.create(
+    const saved = await execution.start(
       {
         ownerId,
         workflowVersionId: newer.version.id,
@@ -1098,7 +1108,7 @@ await test(
     assert.ok(renewed);
     assert.equal(renewed.id, claim.id);
     assert.notEqual(renewed.leaseToken, claim.leaseToken);
-    await repository.completeAttempt(
+    await execution.completeAttempt(
       claim,
       { outcome: 'FAILED', code: 'INPUT_CSV_INVALID', message: 'Stale result' },
       ';',
@@ -1139,7 +1149,7 @@ await test(
         executionId: validateResult.execution_id,
         attempt: 1,
         input: storedRun.run.input,
-        operation: runTypes.operation.parse({ code: 'validate', version: 1, parameters: validate.parameters }),
+        operation: operationTypes.operation.parse({ code: 'validate', version: 1, parameters: validate.parameters }),
         priority: storedRun.run.priority,
         profileId: profile.id,
       };
@@ -1170,7 +1180,7 @@ await test(
     await t.test('comparable observations rank priorities and runtime limits exclude configurations', async () => {
       const profile = await runs.source.transaction((manager) => decisions.findActiveProfile(manager));
       assert.ok(profile);
-      const operation = runTypes.operation.parse({ code: 'validate', version: 1, parameters: {} });
+      const operation = operationTypes.operation.parse({ code: 'validate', version: 1, parameters: {} });
       const runtimes = profile.definition.runtimes.map((runtime) => ({
         ...runtime,
         cpuSecondNano: 0,
@@ -1197,7 +1207,7 @@ await test(
           definition,
           operation,
           inputBytes: 50,
-          priority: runTypes.runPriority.parse(priority),
+          priority: runStatus.runPriority.parse(priority),
         });
         assert.equal(result.isFallback, false);
         assert.equal(result.selected?.runtimeConfiguration.environment, expected);
@@ -2032,7 +2042,7 @@ await test(
           executionId,
           attempt: 1,
           input: old.run.input,
-          operation: runTypes.operation.parse({ code: 'export', version: 1, parameters: { delimiter: ';' } }),
+          operation: operationTypes.operation.parse({ code: 'export', version: 1, parameters: { delimiter: ';' } }),
           priority: 'BALANCED',
           profileId: profile.id,
         }),
@@ -2048,7 +2058,7 @@ await test(
         steps: [
           {
             nodeId: exportNode.id,
-            operation: runTypes.operation.parse({ code: 'export', version: 1, parameters: {} }),
+            operation: operationTypes.operation.parse({ code: 'export', version: 1, parameters: {} }),
           },
         ],
       });
@@ -2079,7 +2089,6 @@ await test(
       assert.equal((await beforeRepair.runMigrations()).length, 4);
       const beforeRepairRepository = new runsRepository.RunsRepository(
         beforeRepair,
-        new selectionService.SelectionService(beforeRepair, decisions),
         new runMeasurementsRepository.RunMeasurementsRepository(),
       );
       const backfilled = await beforeRepairRepository.getSnapshot({ ownerId, id: runId });
@@ -2096,7 +2105,6 @@ await test(
       assert.equal((await upgraded.runMigrations()).length, 0);
       const upgradedRepository = new runsRepository.RunsRepository(
         upgraded,
-        new selectionService.SelectionService(upgraded, decisions),
         new runMeasurementsRepository.RunMeasurementsRepository(),
       );
       assert.equal((await upgradedRepository.getSnapshot({ ownerId, id: runId }))?.run.policyVersionId, null);

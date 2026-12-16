@@ -1,9 +1,10 @@
 import type { OnApplicationBootstrap, OnModuleDestroy } from '@nestjs/common';
 import { Injectable } from '@nestjs/common';
 
-import { RunClients } from '../../../modules/run-clients/services/run-clients.service';
-import { csvDelimiter } from '../contracts/run.types';
+import { AttemptDeliveryClient } from '../../../modules/run-clients/services/attempt-delivery.client';
+import { csvDelimiter } from '../contracts/operation.types';
 import { RunsRepository } from '../repositories/runs.repository';
+import { RunExecutionService } from './run-execution.service';
 
 @Injectable()
 export class RunDeliveryService implements OnApplicationBootstrap, OnModuleDestroy {
@@ -12,8 +13,9 @@ export class RunDeliveryService implements OnApplicationBootstrap, OnModuleDestr
   private stopping = false;
 
   constructor(
+    private readonly execution: RunExecutionService,
     private readonly repository: RunsRepository,
-    private readonly clients: RunClients,
+    private readonly delivery: AttemptDeliveryClient,
   ) {}
 
   onApplicationBootstrap(): void {
@@ -41,7 +43,7 @@ export class RunDeliveryService implements OnApplicationBootstrap, OnModuleDestr
       if (attempt) {
         delay = 0;
         try {
-          const result = await this.clients.executeAttempt(attempt);
+          const result = await this.delivery.executeAttempt(attempt);
           if (!result) {
             await this.repository.deferAttempt(attempt);
             return;
@@ -50,7 +52,7 @@ export class RunDeliveryService implements OnApplicationBootstrap, OnModuleDestr
             result.outcome === 'SUCCEEDED' && attempt.operation.code === 'export'
               ? csvDelimiter.parse(attempt.operation.parameters.delimiter)
               : attempt.inputDelimiter;
-          await this.repository.completeAttempt(attempt, result, delimiter);
+          await this.execution.completeAttempt(attempt, result, delimiter);
         } catch {
           await this.repository.retryAttempt(attempt);
         }

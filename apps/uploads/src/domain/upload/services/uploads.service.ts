@@ -3,8 +3,9 @@ import { createHash, randomUUID } from 'node:crypto';
 import { Injectable } from '@nestjs/common';
 
 import { FileStorageService } from '../../../modules/file-storage/services/file-storage.service';
-import type { OwnerUploadParams, RegisterUploadInput, UploadRequestParams } from '../contracts/upload.types';
-import { maxUploadBytes } from '../contracts/upload.types';
+import { maxUploadBytes } from '../constants/upload.constants';
+import type { RegisterUploadInput } from '../contracts/inputs/register-upload.input';
+import type { OwnerUploadParams, UploadRequestParams } from '../contracts/params/upload.params';
 import type { Upload } from '../entities/upload.schema';
 import { UploadError } from '../exceptions/upload.error';
 import { validateCsv } from '../helpers/validate-csv.helper';

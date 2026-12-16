@@ -34,10 +34,6 @@ export interface GraphInput {
   edges: GraphEdgeInput[];
 }
 
-export type SaveWorkflowInput = { ownerId: string; requestKey: string; graph: GraphInput } & (
-  { kind: 'create'; name: string } | { kind: 'revise'; workflowId: string; baseVersionId: string }
-);
-
 export interface Workflow {
   id: string;
   name: string;
@@ -71,29 +67,6 @@ export interface WorkflowGraph {
   edges: WorkflowEdge[];
 }
 
-export interface SaveWorkflowResult {
-  workflow: Workflow;
-  version: WorkflowVersion;
-  graph: WorkflowGraph;
-  nodeIdMap: { clientId: string; nodeId: string }[];
-}
-
-export interface SavedVersion {
-  version: WorkflowVersion;
-  graph: WorkflowGraph;
-  operations: OperationVersion[];
-}
-
 export interface WorkflowListItem extends Workflow {
   latestVersion: VersionSummary | null;
-}
-
-export interface ListWorkflowsParams {
-  ownerId: string;
-  beforeId?: string;
-}
-
-export interface OwnerResourceParams {
-  ownerId: string;
-  id: string;
 }

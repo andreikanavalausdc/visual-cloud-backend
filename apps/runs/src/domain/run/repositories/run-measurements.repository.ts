@@ -5,16 +5,16 @@ import type { EntityManager } from 'typeorm';
 import { z } from 'zod';
 
 import { costModelVersion } from '../../selection/contracts/cost-model.types';
-import type { RuntimeEnvironment, SelectionProfile } from '../../selection/contracts/selection.types';
+import type { RuntimeEnvironment } from '../../selection/contracts/selection.types';
 import { runtimeDecision, selectionProfile } from '../../selection/contracts/selection.types';
-import { formatCost } from '../../selection/services/runtime-predictor';
+import { formatCost } from '../../selection/helpers/format-cost.helper';
 import type {
-  AttemptMeasurements,
   CloseWorkerObservationWindowInput,
   RecordAttemptObservationInput,
-  RunMeasurements,
-} from '../contracts/run-measurements.types';
-import { allocateWorkerIdleCost, computeCostNano } from '../helpers/calculate-runtime-cost.helper';
+} from '../contracts/inputs/run-measurement.input';
+import type { AttemptMeasurements, RunMeasurements } from '../contracts/run-measurements.types';
+import { WorkerObservationWindowError } from '../exceptions/run.error';
+import { calculateAttemptCost, calculateWorkerIdleCost } from '../helpers/calculate-runtime-cost.helper';
 
 const integerText = z.string().regex(/^\d+$/);
 const storedInteger = integerText.transform(Number).pipe(z.int().nonnegative());
@@ -60,28 +60,6 @@ const runMeasurementSources = z.object({
   endsAt: z.date().nullable(),
 });
 const idRows = z.object({ id: z.uuid() }).array();
-
-type Runtime = SelectionProfile['definition']['runtimes'][number];
-
-function selectedRuntime({ decision, definition }: z.infer<typeof pricedAttempt>): Runtime | undefined {
-  const configurationId = decision?.candidates.find((candidate) => candidate.id === decision.selectedCandidateId)
-    ?.runtimeConfiguration.id;
-  return definition?.runtimes.find((runtime) => runtime.id === configurationId);
-}
-
-function sameWorkerRates(runtime: Runtime, worker: Runtime): boolean {
-  return (
-    runtime.region === worker.region &&
-    runtime.executionModel === worker.executionModel &&
-    runtime.cpuUnits === worker.cpuUnits &&
-    runtime.memoryMib === worker.memoryMib &&
-    runtime.cpuSecondNano === worker.cpuSecondNano &&
-    runtime.memoryGibSecondNano === worker.memoryGibSecondNano &&
-    runtime.requestNano === worker.requestNano
-  );
-}
-
-export class WorkerObservationWindowError extends Error {}
 
 @Injectable()
 export class RunMeasurementsRepository {
@@ -139,11 +117,7 @@ export class RunMeasurementsRepository {
     const actualCpuMicroseconds = source.actualCpuMicroseconds ?? fields.actualCpuMicroseconds ?? null;
     const peakMemoryBytes = source.peakMemoryBytes ?? fields.peakMemoryBytes ?? null;
     const billedMs = source.billedMs ?? fields.billedMs ?? null;
-    const runtime = selectedRuntime(source);
-    const chargeMs = runtime?.environment === 'WORKER' ? processingMs : billedMs;
-    const modeledCostNano =
-      source.modeledCostNano ??
-      (runtime && chargeMs !== null ? computeCostNano(runtime, chargeMs) + BigInt(runtime.requestNano) : null);
+    const modeledCostNano = source.modeledCostNano ?? calculateAttemptCost(source, { processingMs, billedMs });
     if (
       processingMs === source.processingMs &&
       actualCpuMicroseconds === source.actualCpuMicroseconds &&
@@ -347,38 +321,12 @@ export class RunMeasurementsRepository {
        WHERE run.id = ANY($1::uuid[]) AND attempt.runtime_environment = 'WORKER' AND attempt.aws_claimed_at IS NOT NULL`,
       [affectedRunIds],
     );
-    const processingMsByRun = new Map<string, bigint>();
-    let activeMs = 0n;
-    for (const attempt of workerAttempt.array().parse(attempts)) {
-      const { runId, runFinishedAt, attemptFinishedAt, awsClaimedAt, processingMs } = attempt;
-      const runtime = selectedRuntime(attempt);
-      if (
-        !runFinishedAt ||
-        !attemptFinishedAt ||
-        !awsClaimedAt ||
-        awsClaimedAt < startsAt ||
-        attemptFinishedAt > endsAt ||
-        processingMs === null ||
-        !runtime ||
-        !sameWorkerRates(runtime, worker) ||
-        attempt.definition?.costModel.id !== profile.definition.costModel.id ||
-        attempt.definition.costModel.version !== profile.definition.costModel.version ||
-        attempt.definition.costModel.currency !== profile.definition.costModel.currency
-      ) {
-        throw new WorkerObservationWindowError(
-          'Window must cover all observed Worker attempts of each affected run at matching rates',
-        );
-      }
-      const duration = BigInt(processingMs);
-      activeMs += duration;
-      processingMsByRun.set(runId, (processingMsByRun.get(runId) ?? 0n) + duration);
-    }
-    if (activeMs > BigInt(provisionedWorkerMs)) {
-      throw new WorkerObservationWindowError('Observed processing exceeds the provisioned Worker time');
-    }
-    const idleCostNano = computeCostNano(worker, Number(BigInt(provisionedWorkerMs) - activeMs));
-    const allocations = allocateWorkerIdleCost(idleCostNano, processingMsByRun);
-    const unallocatedIdle = allocations.size === 0 ? idleCostNano : 0n;
+    const { idleCostNano, allocations, unallocatedIdle } = calculateWorkerIdleCost(
+      workerAttempt.array().parse(attempts),
+      worker,
+      profile.definition.costModel,
+      { startsAt, endsAt, provisionedWorkerMs },
+    );
     const id = randomUUID();
     await manager.query(
       `INSERT INTO app.worker_observation_windows

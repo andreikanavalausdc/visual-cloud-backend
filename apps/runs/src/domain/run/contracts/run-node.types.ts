@@ -1,8 +1,10 @@
 import { z } from 'zod';
 
 import { runtimeDecision } from '../../selection/contracts/selection.types';
-import { nodeStatus, operation, uploadSnapshot } from './run.types';
+import { operation } from './operation.types';
 import { attemptMeasurements } from './run-measurements.types';
+import { nodeStatus } from './run-status.types';
+import { uploadSnapshot } from './source-snapshots';
 
 export interface RunNodeParams {
   ownerId: string;

@@ -1,0 +1,1 @@
+export const USERS_INTERNAL_TOKEN = Symbol('USERS_INTERNAL_TOKEN');

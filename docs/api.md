@@ -1,0 +1,61 @@
+# Auth, Workflows, and Uploads
+
+## Auth API
+
+| Route                      | Expected behavior                                                                                                                        |
+| -------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| `POST /api/v1/auth/login`  | Accepts JSON `{email, password}`. Returns `200` with `{user, capabilities}` and sets a session cookie. Invalid credentials return `401`. |
+| `GET /api/v1/auth/session` | Returns `200` with `{user, capabilities}` for an active session or `401 AUTH_REQUIRED`.                                                  |
+| `POST /api/v1/auth/logout` | Revokes the session, clears the cookie, and returns `204`.                                                                               |
+
+Login and logout require an `Origin` header equal to `APP_ORIGIN`. Browser requests include credentials. The cookie
+lasts eight hours. With an HTTPS origin, Auth sets a `Secure`, host-only `__Host-vcp_session` cookie. HTTP is available
+for loopback development.
+
+For a manual check, log in, send the session cookie to the session route, log out, and repeat the session request with
+the original cookie. Expect `200 → 200 → 204 → 401`.
+
+## Workflows API
+
+| Route                                     | Behavior                                                                           |
+| ----------------------------------------- | ---------------------------------------------------------------------------------- |
+| `GET /api/v1/operations`                  | Returns the versioned Validate, Filter, Transform, and Export CSV contracts.       |
+| `GET /api/v1/workflows?cursor=...`        | Lists the current owner's workflows with a cursor and their latest versions.       |
+| `GET /api/v1/workflows/:id`               | Returns workflow details and the latest published version summary.                 |
+| `GET /api/v1/workflow-versions/:id`       | Returns the exact published graph and operation contracts referenced by its nodes. |
+| `POST /api/v1/workflows`                  | Accepts `{request_key, name, graph}` and publishes version 1.                      |
+| `POST /api/v1/workflows/:id/versions`     | Accepts `{request_key, base_version_id, graph}` and publishes the next version.    |
+| `GET /api/v1/workflow-saves/:request_key` | Returns the saved result as `{state: "SUCCEEDED", result}` once committed.         |
+
+Use the session cookie from Auth. Save requests also require a matching `Origin` header. The graph contains `nodes`
+with `client_id`, `operation_version_id`, `title`, `parameters`, `position_x`, and `position_y`, and `edges`
+with `source_client_id` and `target_client_id`. An accepted graph has 1–30 blocks in a connected chain. Invalid topology
+or parameters return 422 with paths and affected block or edge identifiers.
+
+Both save endpoints return 201 with the canonical graph and `node_id_map`. Repeating the same request key and intent
+returns the original result. A reused key with changed intent returns `409 REQUEST_KEY_CONFLICT`. A stale base returns
+`409 VERSION_CONFLICT` with `error.current_version_id`. A recovery lookup can return 404 before the transaction commits.
+Retry with the original request key after an uncertain response.
+
+## Uploads API
+
+| Route                                          | Behavior                                                                                                                                |
+| ---------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| `POST /api/v1/uploads`                         | Accepts multipart `file` and UUID `upload_request_key`. Returns 201 with confirmed CSV metadata after validating and storing the bytes. |
+| `GET /api/v1/uploads/:id`                      | Returns metadata for the current owner's available upload.                                                                              |
+| `GET /api/v1/uploads/by-request/:key`          | Recovers a completed upload by the current owner's request key.                                                                         |
+| `GET /api/v1/uploads/:id/download`             | Serves the current owner's verified CSV as an attachment using its original filename.                                                   |
+| `POST /internal/v1/attempts/:attemptId/output` | Accepts multipart `owner_id` and `file`. Registers one verified CSV output for the attempt and returns `{upload_id}`.                   |
+| `GET /internal/v1/uploads/:id?owner_id=...`    | Serves the owner's verified bytes for an executor.                                                                                      |
+
+Browser requests carry the Auth session cookie. Upload POSTs also require the configured `Origin`. An accepted file has
+a valid UTF-8 CSV structure and is at most 10 MiB. A malformed or unfinished transfer creates no available upload.
+Reusing a key with identical bytes and filename returns the original upload if its stored bytes still match the
+recorded checksum. A changed request returns HTTP 409. Missing or corrupted bytes return HTTP 404. The internal
+routes use `Authorization: Bearer <UPLOADS_INTERNAL_TOKEN>`. The calling service supplies the owner and attempt IDs
+from its own attempt record. For public downloads, Uploads derives the owner from the session cookie and verifies
+the current size and checksum. A foreign or unknown ID returns `404 RESOURCE_UNAVAILABLE`.
+
+PostgreSQL stores the checksum, size, owner, and request or attempt binding. The file directory stores the bytes.
+If metadata publication has an uncertain outcome, the service preserves the written object so retries can recover a
+committed upload. Keep the directory alongside the Uploads database when backing up or moving a local environment.

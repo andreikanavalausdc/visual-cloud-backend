@@ -1,14 +1,10 @@
 import { Injectable } from '@nestjs/common';
 
-import type {
-  ListWorkflowsParams,
-  OperationVersion,
-  OwnerResourceParams,
-  SavedVersion,
-  SaveWorkflowInput,
-  SaveWorkflowResult,
-  WorkflowListItem,
-} from '../contracts/workflow.types';
+import type { SaveWorkflowInput } from '../contracts/inputs/save-workflow.input';
+import type { ListWorkflowsParams, OwnerResourceParams } from '../contracts/params/workflow.params';
+import type { SaveWorkflowResult } from '../contracts/results/save-workflow.result';
+import type { SavedWorkflowVersionResult } from '../contracts/results/saved-workflow-version.result';
+import type { OperationVersion, WorkflowListItem } from '../contracts/workflow.types';
 import { RequestKeyConflictError, VersionConflictError, WorkflowUnavailableError } from '../exceptions/workflow.error';
 import { validateGraph } from '../helpers/validate-graph.helper';
 import { WorkflowsRepository } from '../repositories/workflows.repository';
@@ -37,7 +33,7 @@ export class WorkflowsService {
     return workflow;
   }
 
-  async getVersion(params: OwnerResourceParams): Promise<SavedVersion> {
+  async getVersion(params: OwnerResourceParams): Promise<SavedWorkflowVersionResult> {
     const version = await this.workflows.findPublishedVersion(params);
     if (!version) {
       throw new WorkflowUnavailableError();

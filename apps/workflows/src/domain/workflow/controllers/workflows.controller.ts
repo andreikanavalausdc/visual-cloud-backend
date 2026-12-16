@@ -1,86 +1,37 @@
-import { Body, Controller, Get, Header, Inject, Param, Post, Query, Req } from '@nestjs/common';
+import { Body, Get, Header, Inject, Param, Post, Query, Req } from '@nestjs/common';
 import { ApiCookieAuth, ApiTags } from '@nestjs/swagger';
 import { parse } from 'cookie';
 import type { Request } from 'express';
-import type { z } from 'zod';
 
 import { RequestError } from '../../../../../../libs/bootstrap/src/http';
 import { sessionCookieName } from '../../../../../../libs/shared/src/contracts/session-cookie';
+import { WebController } from '../../../../../../libs/shared/src/decorators/web-controller.decorator';
 import { AuthClient } from '../../../../../../libs/shared/src/modules/auth-client/services/auth-client.service';
 import type { WorkflowsEnvironment } from '../../../configs/schema.config';
 import { WORKFLOWS_SETTINGS } from '../../../configs/schema.config';
-import {
-  createWorkflowDTO,
-  mapGraphDTOToGraphInput,
-  resourceId,
-  saveWorkflowVersionDTO,
-} from '../contracts/workflow.dto';
-import type { OperationRTO, SavedVersionRTO, SaveWorkflowRTO, WorkflowListItemRTO } from '../contracts/workflow.rto';
+import { createWorkflowDTO, resourceId, saveWorkflowVersionDTO } from '../contracts/dto/workflow.dto';
+import type { SaveWorkflowInput } from '../contracts/inputs/save-workflow.input';
+import type { OwnerResourceParams } from '../contracts/params/workflow.params';
+import type {
+  OperationRTO,
+  SavedVersionRTO,
+  SaveWorkflowRTO,
+  WorkflowListItemRTO,
+} from '../contracts/rto/workflow.rto';
+import { mapGraphDTOToGraphInput } from '../helpers/map-graph-dto-to-graph-input.helper';
 import {
   mapOperationToRTO,
   mapSavedVersionToRTO,
   mapSaveWorkflowResultToRTO,
   mapWorkflowListItemToRTO,
-} from '../contracts/workflow.rto';
-import type { OwnerResourceParams, SaveWorkflowInput } from '../contracts/workflow.types';
-import {
-  GraphValidationError,
-  RequestKeyConflictError,
-  VersionConflictError,
-  WorkflowUnavailableError,
-} from '../exceptions/workflow.error';
+} from '../helpers/map-workflow-responses.helper';
+import { parseWorkflowDTO } from '../helpers/parse-workflow-dto.helper';
+import { toWorkflowHttpError } from '../helpers/to-workflow-http-error.helper';
 import { WorkflowsService } from '../services/workflows.service';
-
-function parseDTO<T>(schema: z.ZodType<T>, input: unknown): T {
-  const parsed = schema.safeParse(input);
-  if (!parsed.success) {
-    throw new RequestError('INVALID_REQUEST', {
-      fieldErrors: parsed.error.issues.map((issue) => ({
-        path: issue.path.reduce<string>(
-          (path, segment) =>
-            typeof segment === 'number'
-              ? path + '[' + segment + ']'
-              : [path, String(segment)].filter(Boolean).join('.'),
-          '',
-        ),
-        code: 'INVALID_FIELD',
-        message: issue.message,
-      })),
-    });
-  }
-  return parsed.data;
-}
-
-function toHttpError(error: unknown): never {
-  if (error instanceof GraphValidationError) {
-    throw new RequestError(error.code, {
-      fieldErrors: error.issues.map((issue) => ({
-        path: issue.path,
-        code: issue.code,
-        message: issue.message,
-        node_client_id: issue.nodeClientId,
-        edge: issue.edge && {
-          source_client_id: issue.edge.sourceClientId,
-          target_client_id: issue.edge.targetClientId,
-        },
-      })),
-    });
-  }
-  if (error instanceof VersionConflictError) {
-    throw new RequestError('VERSION_CONFLICT', { currentVersionId: error.currentVersionId });
-  }
-  if (error instanceof RequestKeyConflictError) {
-    throw new RequestError('REQUEST_KEY_CONFLICT');
-  }
-  if (error instanceof WorkflowUnavailableError) {
-    throw new RequestError('RESOURCE_UNAVAILABLE');
-  }
-  throw error;
-}
 
 @ApiTags('Workflows')
 @ApiCookieAuth('session')
-@Controller('api/v1')
+@WebController('', 1)
 export class WorkflowsController {
   constructor(
     private readonly workflows: WorkflowsService,
@@ -102,7 +53,7 @@ export class WorkflowsController {
     @Query('cursor') cursor: unknown,
   ): Promise<{ items: WorkflowListItemRTO[]; next_cursor: string | null }> {
     const ownerId = await this.ownerId(request);
-    const page = await this.workflows.list({ ownerId, beforeId: parseDTO(resourceId.optional(), cursor) });
+    const page = await this.workflows.list({ ownerId, beforeId: parseWorkflowDTO(resourceId.optional(), cursor) });
     return { items: page.items.map(mapWorkflowListItemToRTO), next_cursor: page.nextCursor };
   }
 
@@ -113,7 +64,7 @@ export class WorkflowsController {
     @Param('id') id: string,
   ): Promise<WorkflowListItemRTO & { capabilities: { workflow_management: boolean } }> {
     const params = await this.resource(request, id);
-    const workflow = await this.workflows.getWorkflow(params).catch(toHttpError);
+    const workflow = await this.workflows.getWorkflow(params).catch(toWorkflowHttpError);
     return { ...mapWorkflowListItemToRTO(workflow), capabilities: { workflow_management: false } };
   }
 
@@ -121,7 +72,7 @@ export class WorkflowsController {
   @Header('Cache-Control', 'no-store')
   async getVersion(@Req() request: Request, @Param('id') id: string): Promise<SavedVersionRTO> {
     const params = await this.resource(request, id);
-    return mapSavedVersionToRTO(await this.workflows.getVersion(params).catch(toHttpError));
+    return mapSavedVersionToRTO(await this.workflows.getVersion(params).catch(toWorkflowHttpError));
   }
 
   @Get('workflow-saves/:requestKey')
@@ -133,7 +84,7 @@ export class WorkflowsController {
     const params = await this.resource(request, requestKey);
     return {
       state: 'SUCCEEDED',
-      result: mapSaveWorkflowResultToRTO(await this.workflows.getSave(params).catch(toHttpError)),
+      result: mapSaveWorkflowResultToRTO(await this.workflows.getSave(params).catch(toWorkflowHttpError)),
     };
   }
 
@@ -142,7 +93,7 @@ export class WorkflowsController {
   async createWorkflow(@Req() request: Request, @Body() body: unknown): Promise<SaveWorkflowRTO> {
     const ownerId = await this.ownerIdForSave(request);
     try {
-      const dto = parseDTO(createWorkflowDTO, body);
+      const dto = parseWorkflowDTO(createWorkflowDTO, body);
       const input: SaveWorkflowInput = {
         kind: 'create',
         ownerId,
@@ -152,7 +103,7 @@ export class WorkflowsController {
       };
       return mapSaveWorkflowResultToRTO(await this.workflows.save(input));
     } catch (error) {
-      return toHttpError(error);
+      return toWorkflowHttpError(error);
     }
   }
 
@@ -161,18 +112,18 @@ export class WorkflowsController {
   async saveVersion(@Req() request: Request, @Param('id') id: string, @Body() body: unknown): Promise<SaveWorkflowRTO> {
     const ownerId = await this.ownerIdForSave(request);
     try {
-      const dto = parseDTO(saveWorkflowVersionDTO, body);
+      const dto = parseWorkflowDTO(saveWorkflowVersionDTO, body);
       const input: SaveWorkflowInput = {
         kind: 'revise',
         ownerId,
-        workflowId: parseDTO(resourceId, id),
+        workflowId: parseWorkflowDTO(resourceId, id),
         baseVersionId: dto.base_version_id,
         requestKey: dto.request_key,
         graph: mapGraphDTOToGraphInput(dto.graph),
       };
       return mapSaveWorkflowResultToRTO(await this.workflows.save(input));
     } catch (error) {
-      return toHttpError(error);
+      return toWorkflowHttpError(error);
     }
   }
 
@@ -191,6 +142,6 @@ export class WorkflowsController {
 
   private async resource(request: Request, id: string): Promise<OwnerResourceParams> {
     const ownerId = await this.ownerId(request);
-    return { ownerId, id: parseDTO(resourceId, id) };
+    return { ownerId, id: parseWorkflowDTO(resourceId, id) };
   }
 }

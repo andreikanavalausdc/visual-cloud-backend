@@ -2,8 +2,8 @@ import { createHash, randomUUID } from 'node:crypto';
 
 import { z } from 'zod';
 
-import type { Operation } from '../../../apps/runs/src/domain/run/contracts/run.types';
-import type { runPriority } from '../../../apps/runs/src/domain/run/contracts/run.types';
+import type { Operation } from '../../../apps/runs/src/domain/run/contracts/operation.types';
+import type { runPriority } from '../../../apps/runs/src/domain/run/contracts/run-status.types';
 import type { SelectionProfile } from '../../../apps/runs/src/domain/selection/contracts/selection.types';
 import {
   runtimeEnvironment,

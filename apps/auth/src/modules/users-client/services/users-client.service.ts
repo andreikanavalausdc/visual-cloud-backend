@@ -1,9 +1,9 @@
 import { Inject, Injectable } from '@nestjs/common';
 
-import { RequestError } from '../../../../../../libs/bootstrap/src/http';
-import type { Credentials, PublicUser } from '../../../../../../libs/shared/src/contracts/users.contract';
+import type { UserProfile, VerifyCredentialsInput } from '../../../../../../libs/shared/src/contracts/user-profile';
 import { userReplySchema } from '../../../../../../libs/shared/src/contracts/users.contract';
 import type { AuthEnvironment } from '../../../configs/schema.config';
+import { AuthError } from '../../../domain/auth/exceptions/auth.error';
 
 export const AUTH_SETTINGS = Symbol('AUTH_SETTINGS');
 
@@ -11,15 +11,15 @@ export const AUTH_SETTINGS = Symbol('AUTH_SETTINGS');
 export class UsersClient {
   constructor(@Inject(AUTH_SETTINGS) private readonly settings: AuthEnvironment) {}
 
-  verifyCredentials(input: Credentials): Promise<PublicUser | null> {
+  verifyCredentials(input: VerifyCredentialsInput): Promise<UserProfile | null> {
     return this.request('/internal/v1/users/verify-credentials', input);
   }
 
-  findActiveProfile(id: string): Promise<PublicUser | null> {
+  findActiveProfile(id: string): Promise<UserProfile | null> {
     return this.request('/internal/v1/users/' + encodeURIComponent(id));
   }
 
-  private async request(path: string, credentials?: Credentials): Promise<PublicUser | null> {
+  private async request(path: string, credentials?: VerifyCredentialsInput): Promise<UserProfile | null> {
     try {
       const headers = { Authorization: 'Bearer ' + this.settings.USERS_INTERNAL_TOKEN };
       const response = await fetch(new URL(path, this.settings.USERS_ORIGIN), {
@@ -39,7 +39,7 @@ export class UsersClient {
       const result: unknown = await response.json();
       return userReplySchema.parse(result).user;
     } catch (error) {
-      throw new RequestError('SERVICE_UNAVAILABLE', { cause: error });
+      throw new AuthError('SERVICE_UNAVAILABLE', { cause: error });
     }
   }
 }

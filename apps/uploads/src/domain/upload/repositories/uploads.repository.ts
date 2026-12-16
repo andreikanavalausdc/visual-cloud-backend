@@ -2,7 +2,7 @@ import { Injectable } from '@nestjs/common';
 import { DataSource } from 'typeorm';
 import { z } from 'zod';
 
-import type { OwnerUploadParams, UploadRequestParams } from '../contracts/upload.types';
+import type { OwnerUploadParams, UploadRequestParams } from '../contracts/params/upload.params';
 import type { Upload } from '../entities/upload.schema';
 import { uploadSchema } from '../entities/upload.schema';
 

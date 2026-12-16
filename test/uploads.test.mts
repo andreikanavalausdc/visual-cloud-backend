@@ -13,7 +13,7 @@ import { z } from 'zod';
 
 import uploadsApp from '../apps/uploads/src/app.module.js';
 import uploadsDatabase from '../apps/uploads/src/configs/uploads-data-source.js';
-import uploadTypes from '../apps/uploads/src/domain/upload/contracts/upload.types.js';
+import uploadTypes from '../apps/uploads/src/domain/upload/constants/upload.constants.js';
 import uploadsEntity from '../apps/uploads/src/domain/upload/entities/upload.schema.js';
 import databaseConfig from '../libs/shared/src/configs/database.config.js';
 

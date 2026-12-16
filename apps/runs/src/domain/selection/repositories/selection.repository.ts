@@ -2,7 +2,7 @@ import { Injectable } from '@nestjs/common';
 import type { EntityManager } from 'typeorm';
 import { z } from 'zod';
 
-import type { CreateRunInput } from '../../run/contracts/run.types';
+import type { CreateRunInput } from '../../run/contracts/inputs/create-run.input';
 import type { ForecastSet, RuntimeDecision, SelectionProfile } from '../contracts/selection.types';
 import { forecastSet, runtimeDecision, selectionProfile } from '../contracts/selection.types';
 

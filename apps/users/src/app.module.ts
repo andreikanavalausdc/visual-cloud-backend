@@ -8,7 +8,9 @@ import { setupSwagger } from '../../../libs/bootstrap/src/swagger';
 import { DatabaseShutdown } from '../../../libs/shared/src/database/database-shutdown';
 import type { UsersEnvironment } from './configs/schema.config';
 import { usersDataSource } from './configs/users-data-source';
-import { InternalUsersGuard, USERS_INTERNAL_TOKEN, UsersController } from './domain/user/controllers/users.controller';
+import { USERS_INTERNAL_TOKEN } from './domain/user/constants/users.constants';
+import { UsersController } from './domain/user/controllers/users.controller';
+import { InternalUsersGuard } from './domain/user/guards/internal-users.guard';
 import { UsersRepository } from './domain/user/repositories/users.repository';
 import { UsersService } from './domain/user/services/users.service';
 

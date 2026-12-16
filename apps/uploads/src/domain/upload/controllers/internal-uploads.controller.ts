@@ -1,6 +1,5 @@
 import {
   Body,
-  Controller,
   Get,
   Header,
   Param,
@@ -13,16 +12,24 @@ import {
 } from '@nestjs/common';
 import { ApiExcludeController } from '@nestjs/swagger';
 
-import { parseUploadDTO, registerOutputDTO, uploadFileDTO, uploadIdDTO, uploadOwnerDTO } from '../contracts/upload.dto';
-import { mapUploadToRTO, type UploadRTO } from '../contracts/upload.rto';
+import { InternalController } from '../../../../../../libs/shared/src/decorators/internal-controller.decorator';
+import {
+  parseUploadDTO,
+  registerOutputDTO,
+  uploadFileDTO,
+  uploadIdDTO,
+  uploadOwnerDTO,
+} from '../contracts/dto/upload.dto';
+import type { UploadRTO } from '../contracts/rto/upload.rto';
+import { InternalUploadsGuard } from '../guards/upload-access.guard';
+import { mapUploadToRTO } from '../helpers/map-upload-to-upload-rto.helper';
+import { toUploadHttpError } from '../helpers/to-upload-http-error.helper';
+import { UploadFileInterceptor } from '../interceptors/upload-file.interceptor';
 import { UploadsService } from '../services/uploads.service';
-import { InternalUploadsGuard } from './upload-access.guard';
-import { UploadFileInterceptor } from './upload-file.interceptor';
-import { toUploadHttpError } from './upload-http-error';
 
 @ApiExcludeController()
 @UseGuards(InternalUploadsGuard)
-@Controller('internal/v1')
+@InternalController('', 1)
 export class InternalUploadsController {
   constructor(private readonly uploads: UploadsService) {}
 

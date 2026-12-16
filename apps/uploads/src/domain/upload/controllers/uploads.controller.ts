@@ -1,6 +1,5 @@
 import {
   Body,
-  Controller,
   Get,
   Header,
   Param,
@@ -12,52 +11,31 @@ import {
   UseGuards,
   UseInterceptors,
 } from '@nestjs/common';
-import { ApiBody, ApiConsumes, ApiCookieAuth, ApiCreatedResponse, ApiOkResponse, ApiTags } from '@nestjs/swagger';
+import { ApiCookieAuth, ApiTags } from '@nestjs/swagger';
 import type { Response } from 'express';
 
-import { ApiHttpError } from '../../../../../../libs/bootstrap/src/swagger';
-import { createUploadDTO, parseUploadDTO, uploadFileDTO, uploadIdDTO } from '../contracts/upload.dto';
-import type { UploadRTO } from '../contracts/upload.rto';
-import { mapUploadToRTO } from '../contracts/upload.rto';
+import { WebController } from '../../../../../../libs/shared/src/decorators/web-controller.decorator';
+import { createUploadDTO, parseUploadDTO, uploadFileDTO, uploadIdDTO } from '../contracts/dto/upload.dto';
+import type { UploadRTO } from '../contracts/rto/upload.rto';
+import { ApiCreateUpload, ApiDownloadUpload } from '../decorators/upload-swagger.decorator';
+import type { UploadRequest } from '../guards/upload-access.guard';
+import { UploadSessionGuard } from '../guards/upload-access.guard';
+import { mapUploadToRTO } from '../helpers/map-upload-to-upload-rto.helper';
+import { toUploadHttpError } from '../helpers/to-upload-http-error.helper';
+import { UploadFileInterceptor } from '../interceptors/upload-file.interceptor';
 import { UploadsService } from '../services/uploads.service';
-import type { UploadRequest } from './upload-access.guard';
-import { UploadSessionGuard } from './upload-access.guard';
-import { UploadFileInterceptor } from './upload-file.interceptor';
-import { toUploadHttpError } from './upload-http-error';
 
 @ApiTags('Uploads')
 @ApiCookieAuth('session')
 @UseGuards(UploadSessionGuard)
-@Controller('api/v1/uploads')
+@WebController('uploads', 1)
 export class UploadsController {
   constructor(private readonly uploads: UploadsService) {}
 
   @Post()
-  @ApiCreatedResponse({ description: 'CSV upload confirmed' })
-  @ApiHttpError('INVALID_REQUEST')
-  @ApiHttpError('AUTH_REQUIRED')
-  @ApiHttpError('ORIGIN_FORBIDDEN')
-  @ApiHttpError('RESOURCE_UNAVAILABLE')
-  @ApiHttpError('REQUEST_KEY_CONFLICT')
-  @ApiHttpError('UPLOAD_EXPIRED', 'UPLOAD_DELETED')
-  @ApiHttpError('UPLOAD_TOO_LARGE')
-  @ApiHttpError('UNSUPPORTED_FILE_TYPE')
-  @ApiHttpError('INPUT_INVALID')
-  @ApiHttpError('INTERNAL_ERROR')
-  @ApiHttpError('SERVICE_UNAVAILABLE')
   @Header('Cache-Control', 'no-store')
   @UseInterceptors(UploadFileInterceptor)
-  @ApiConsumes('multipart/form-data')
-  @ApiBody({
-    schema: {
-      type: 'object',
-      required: ['upload_request_key', 'file'],
-      properties: {
-        upload_request_key: { type: 'string', format: 'uuid' },
-        file: { type: 'string', format: 'binary' },
-      },
-    },
-  })
+  @ApiCreateUpload()
   async create(
     @Req() request: UploadRequest,
     @UploadedFile() value: unknown,
@@ -98,13 +76,7 @@ export class UploadsController {
   @Get(':id/download')
   @Header('Cache-Control', 'no-store')
   @Header('X-Content-Type-Options', 'nosniff')
-  @ApiOkResponse({
-    description: 'CSV attachment',
-    content: { 'text/csv': { schema: { type: 'string', format: 'binary' } } },
-  })
-  @ApiHttpError('AUTH_REQUIRED')
-  @ApiHttpError('RESOURCE_UNAVAILABLE')
-  @ApiHttpError('UPLOAD_EXPIRED', 'UPLOAD_DELETED')
+  @ApiDownloadUpload()
   async download(
     @Req() request: UploadRequest,
     @Param('id') rawId: string,

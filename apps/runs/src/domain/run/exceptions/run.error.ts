@@ -1,3 +1,7 @@
 export class RunUnavailableError extends Error {}
 
 export class RunRequestKeyConflictError extends Error {}
+
+export class RunDependencyUnavailableError extends Error {}
+
+export class WorkerObservationWindowError extends Error {}

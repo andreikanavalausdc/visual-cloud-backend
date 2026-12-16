@@ -55,6 +55,21 @@ export async function readDocument<T>(directory: string, filename: string, schem
   return schema.parse(body);
 }
 
+export async function optionalDocument<T>(
+  directory: string,
+  filename: string,
+  schema: z.ZodType<T>,
+): Promise<T | null> {
+  try {
+    return await readDocument(directory, filename, schema);
+  } catch (error) {
+    if (error instanceof Error && 'code' in error && error.code === 'ENOENT') {
+      return null;
+    }
+    throw error;
+  }
+}
+
 export async function readTrials(directory: string, plan: Plan): Promise<Map<string, Trial>> {
   const trials = new Map<string, Trial>();
   for (const { conditionId, requestKeys } of plan.schedule) {

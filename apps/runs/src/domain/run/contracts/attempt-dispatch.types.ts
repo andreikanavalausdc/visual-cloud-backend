@@ -1,9 +1,10 @@
 import { z } from 'zod';
 
 import { stateMachineArn } from '../../../configs/schema.config';
+import type { RuntimeEnvironment } from '../../selection/contracts/selection.types';
 import { runtimeEnvironment } from '../../selection/contracts/selection.types';
-import type { ClaimedAttempt } from './run.types';
-import { claimedAttempt } from './run.types';
+import type { ClaimedAttempt } from './attempt.types';
+import { claimedAttempt } from './attempt.types';
 
 export const awsAttemptWindowSeconds = 600;
 
@@ -14,10 +15,10 @@ export const dispatchableAttempt = claimedAttempt.extend({
 });
 export type DispatchableAttempt = z.infer<typeof dispatchableAttempt> & ClaimedAttempt;
 
-export const claimAwsAttempt = z.strictObject({
-  environment: runtimeEnvironment,
-});
-export type ClaimAwsAttemptInput = { id: string } & z.infer<typeof claimAwsAttempt>;
+export interface ClaimAwsAttemptInput {
+  id: string;
+  environment: RuntimeEnvironment;
+}
 
 export const attemptJobSource = claimedAttempt.pick({
   id: true,

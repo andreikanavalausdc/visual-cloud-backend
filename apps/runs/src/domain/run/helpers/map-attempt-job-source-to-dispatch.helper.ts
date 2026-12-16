@@ -1,5 +1,5 @@
 import type { AttemptJobSource } from '../contracts/attempt-dispatch.types';
-import type { CsvDelimiter, Operation } from '../contracts/run.types';
+import type { CsvDelimiter, Operation } from '../contracts/operation.types';
 
 interface AttemptDispatch {
   owner_id: string;

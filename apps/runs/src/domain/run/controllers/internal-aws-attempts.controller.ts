@@ -1,23 +1,20 @@
 import { timingSafeEqual } from 'node:crypto';
 
-import { Body, Controller, Header, HttpCode, Inject, Param, Post, Req, Res } from '@nestjs/common';
+import { Body, Header, HttpCode, Inject, Param, Post, Req, Res } from '@nestjs/common';
 import { ApiExcludeController } from '@nestjs/swagger';
 import type { Request, Response } from 'express';
 
 import { RequestError } from '../../../../../../libs/bootstrap/src/http';
+import { InternalController } from '../../../../../../libs/shared/src/decorators/internal-controller.decorator';
 import type { RunsEnvironment } from '../../../configs/schema.config';
 import { RUNS_SETTINGS } from '../../../configs/schema.config';
-import { runtimeEnvironment } from '../../selection/contracts/selection.types';
-import { claimAwsAttempt } from '../contracts/attempt-dispatch.types';
-import { resourceId } from '../contracts/run.types';
-import { executorMeasurement } from '../contracts/run-measurements.types';
+import { claimAwsAttemptDTO, recordExecutorMeasurementDTO } from '../contracts/dto/internal-aws-attempt.dto';
+import { resourceId } from '../contracts/run-identity.schema';
 import { mapAttemptJobSourceToDispatch } from '../helpers/map-attempt-job-source-to-dispatch.helper';
 import { RunsService } from '../services/runs.service';
 
-const recordMeasurement = executorMeasurement.extend({ environment: runtimeEnvironment });
-
 @ApiExcludeController()
-@Controller('internal/v1/attempts')
+@InternalController('attempts', 1)
 export class InternalAwsAttemptsController {
   constructor(
     private readonly runs: RunsService,
@@ -34,7 +31,7 @@ export class InternalAwsAttemptsController {
   ): Promise<void> {
     this.authenticate(request);
     const id = resourceId.safeParse(rawId);
-    const dto = claimAwsAttempt.safeParse(body);
+    const dto = claimAwsAttemptDTO.safeParse(body);
     if (!id.success || !dto.success) {
       throw new RequestError('INVALID_REQUEST');
     }
@@ -52,7 +49,7 @@ export class InternalAwsAttemptsController {
   async record(@Param('id') rawId: string, @Body() body: unknown, @Req() request: Request): Promise<void> {
     this.authenticate(request);
     const id = resourceId.safeParse(rawId);
-    const dto = recordMeasurement.safeParse(body);
+    const dto = recordExecutorMeasurementDTO.safeParse(body);
     if (!id.success || !dto.success) {
       throw new RequestError('INVALID_REQUEST');
     }

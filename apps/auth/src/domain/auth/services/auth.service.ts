@@ -2,10 +2,10 @@ import { createHash, randomBytes } from 'node:crypto';
 
 import { Injectable } from '@nestjs/common';
 
-import { RequestError } from '../../../../../../libs/bootstrap/src/http';
-import type { Credentials, PublicUser } from '../../../../../../libs/shared/src/contracts/users.contract';
+import type { UserProfile, VerifyCredentialsInput } from '../../../../../../libs/shared/src/contracts/user-profile';
 import { UsersClient } from '../../../modules/users-client/services/users-client.service';
 import { SessionsRepository } from '../../session/repositories/sessions.repository';
+import { AuthError } from '../exceptions/auth.error';
 
 export const sessionLifetimeMs = 8 * 60 * 60 * 1000;
 
@@ -20,10 +20,13 @@ export class AuthService {
     private readonly sessions: SessionsRepository,
   ) {}
 
-  async login(input: Credentials, previous: string | undefined): Promise<{ user: PublicUser; token: string }> {
+  async login(
+    input: VerifyCredentialsInput,
+    previous: string | undefined,
+  ): Promise<{ user: UserProfile; token: string }> {
     const user = await this.users.verifyCredentials(input);
     if (user === null) {
-      throw new RequestError('INVALID_CREDENTIALS');
+      throw new AuthError('INVALID_CREDENTIALS');
     }
 
     const token = randomBytes(32).toString('base64url');
@@ -36,19 +39,19 @@ export class AuthService {
     return { user, token };
   }
 
-  async session(token: string | undefined): Promise<PublicUser> {
+  async session(token: string | undefined): Promise<UserProfile> {
     if (token === undefined) {
-      throw new RequestError('AUTH_REQUIRED');
+      throw new AuthError('AUTH_REQUIRED');
     }
     const digest = hashToken(token);
     const id = await this.sessions.findUser(digest);
     if (id === null) {
-      throw new RequestError('AUTH_REQUIRED');
+      throw new AuthError('AUTH_REQUIRED');
     }
     const user = await this.users.findActiveProfile(id);
     if (user === null) {
       await this.sessions.revoke(digest);
-      throw new RequestError('AUTH_REQUIRED');
+      throw new AuthError('AUTH_REQUIRED');
     }
     return user;
   }

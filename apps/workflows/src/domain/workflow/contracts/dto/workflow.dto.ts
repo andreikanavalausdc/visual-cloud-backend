@@ -1,0 +1,35 @@
+import { z } from 'zod';
+
+function isStorableText(value: string): boolean {
+  return !value.includes('\0') && !/\p{Surrogate}/u.test(value);
+}
+
+const title = (max: number) => z.string().trim().min(1).max(max).refine(isStorableText);
+const clientId = z.string().min(1).max(128).refine(isStorableText);
+export const resourceId = z.uuid().transform((value) => value.toLowerCase());
+
+export const graphDTO = z.strictObject({
+  nodes: z.array(
+    z.strictObject({
+      client_id: clientId,
+      operation_version_id: resourceId,
+      title: title(80),
+      parameters: z.json(),
+      position_x: z.number(),
+      position_y: z.number(),
+    }),
+  ),
+  edges: z.array(
+    z.strictObject({
+      source_client_id: clientId,
+      target_client_id: clientId,
+    }),
+  ),
+});
+
+export const createWorkflowDTO = z.strictObject({ request_key: resourceId, name: title(120), graph: graphDTO });
+export const saveWorkflowVersionDTO = z.strictObject({
+  request_key: resourceId,
+  base_version_id: resourceId,
+  graph: graphDTO,
+});

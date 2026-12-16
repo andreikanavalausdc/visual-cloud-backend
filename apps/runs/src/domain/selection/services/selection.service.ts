@@ -4,8 +4,8 @@ import { Injectable } from '@nestjs/common';
 import type { EntityManager } from 'typeorm';
 import { DataSource } from 'typeorm';
 
-import type { CreateRunInput } from '../../run/contracts/run.types';
-import { runPriority } from '../../run/contracts/run.types';
+import type { CreateRunInput } from '../../run/contracts/inputs/create-run.input';
+import { runPriority } from '../../run/contracts/run-status.types';
 import type {
   DecisionCandidate,
   ForecastAlternative,
@@ -17,8 +17,9 @@ import type {
   SelectRuntimeInput,
 } from '../contracts/selection.types';
 import { SelectionError } from '../exceptions/selection.error';
+import { formatCost } from '../helpers/format-cost.helper';
 import { SelectionRepository } from '../repositories/selection.repository';
-import { formatCost, predictRuntime, predictRuntimeAtAlternativeSize } from './runtime-predictor';
+import { predictRuntime, predictRuntimeAtAlternativeSize } from './runtime-predictor';
 
 const forecastTtlMs = 10 * 60 * 1000;
 

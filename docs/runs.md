@@ -1,0 +1,147 @@
+# Run execution
+
+## Runs API
+
+Build and start the loopback adapter in the sibling `visual-cloud-executors` repository with
+`npm run build` and `npm run start:local`. Set the Runs service origins to Workflows, Uploads, and the adapter.
+Runs can accept requests while the adapter is unavailable. It retries pending deliveries when the adapter returns.
+If the adapter permanently rejects a job, the run snapshot shows a terminal failure with a safe error code and message.
+Workflows accepts a JSON request up to 256 KiB. The local adapter allows 257 KiB for one block and its dispatch envelope.
+
+| Route                                                           | Expected behavior                                                                                                                                                                                                                            |
+| --------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `POST /api/v1/workflow-versions/:id/forecasts`                  | Accepts `{input_upload_id}` and returns three time and cost estimates with evidence levels and launch availability.                                                                                                                          |
+| `POST /api/v1/runs`                                             | Accepts `{workflow_version_id, input_upload_id, priority, request_key, forecast_id}`. Returns `201` for a new run, `200` for an identical replay, or `409 REQUEST_KEY_CONFLICT` if the request key is reused with changed launch parameters. |
+| `GET /api/v1/workflow-versions/:id/runs/by-request/:requestKey` | Restores an accepted run by request key within the session owner's workflow version.                                                                                                                                                         |
+| `GET /api/v1/runs/:id`                                          | Returns a consistent snapshot with its revision, the saved graph, block statuses, and registered file references.                                                                                                                            |
+| `GET /api/v1/runs/:id/events`                                   | Streams full versioned snapshots to the current session owner using Server-Sent Events.                                                                                                                                                      |
+| `GET /api/v1/runs/:runId/nodes/:nodeId`                         | Returns decisions, candidate configurations, the selected candidate, and actual attempts for the block.                                                                                                                                      |
+
+Both POST routes require a session cookie and matching `Origin`. A forecast lasts 10 minutes and applies to its owner,
+published workflow version, input upload, and active selection profile. A new run with an expired or mismatched forecast
+returns `409 FORECAST_STALE`. An accepted request remains replayable after expiry. Earlier local clients can still omit
+`forecast_id` or send `"local"`. Those requests select runtimes under the active profile.
+
+### Browser run updates
+
+Read `GET /api/v1/runs/:id` and open an `EventSource` for `/api/v1/runs/:id/events?after_revision=<revision>`.
+Use the Auth session cookie for both requests. For separate service origins on the same site, use
+`credentials: 'include'` with `fetch` and `withCredentials: true` with `EventSource`. The browser origin must match
+`APP_ORIGIN`; configure any reverse proxy to forward `Last-Event-ID` and flush event data as it arrives.
+
+The `run_snapshot` event carries the same JSON shape as the snapshot endpoint. Its SSE `id` equals `revision`.
+The server honors `Last-Event-ID` before `after_revision` and replays all newer recorded revisions. A stream opened
+without a cursor starts with the latest snapshot. When older history is unavailable or the cursor is ahead, a
+`resync` event carries the current snapshot and resets the cursor. Apply snapshots in increasing revision order
+for the selected run and replace the local snapshot on `resync`. Keep the last snapshot on a connection error
+and mark it stale until the stream recovers. The server sends a heartbeat comment after five seconds of inactivity.
+Close the browser's stream when leaving the run or after receiving the final status.
+
+For frontend integration, set the same exact browser `APP_ORIGIN` in Auth, Workflows, Uploads, and Runs.
+Use two provisioned accounts for acceptance. The BE-09 server integration suite exercises Save through CSV
+download, owner isolation, SSE reconnection, and the five-session metadata workload. Full acceptance also
+requires the editor to render at least 95 of 100 status changes within two seconds of server observation.
+
+For result files, open `/api/v1/uploads/<id>/download` on Uploads using an ID from `results[].upload.id`.
+The Uploads route checks the current file at download time, including for references in older snapshots.
+
+Runs pins the selection profile at launch. Selection stores the decision, candidates, and policy and tariff versions
+before queuing each attempt. PostgreSQL protects the recorded decision and its candidates from changes and deletion.
+The first block uses the uploaded file and later blocks use the actual previous output.
+When no runtime is eligible, the block records the exclusions and the run fails with `NO_ELIGIBLE_RUNTIME`. Local development uses the loopback adapter. The AWS deployment dispatches attempts using the selected
+runtime configuration when `AWS_STATE_MACHINE_ARN` and `AWS_EXECUTOR_TOKEN` are configured.
+
+Profile v1 uses synthetic USD rates and a size-based duration model. The total includes modeled block processing,
+per-runtime wait and preparation time, and workflow overhead. The preview starts with the uploaded size. After an
+operation that can change the size, it can show a conditional estimate at a size within the runtime limits. The
+decision before dispatch uses the actual output of the previous operation.
+The estimated cost includes compute, dispatch charges, and one workflow overhead charge. The response exposes the
+accounting scope and reports `LIMITED` with approximate figures when comparable data are sparse. Profile v1 tries
+Worker, Lambda, then Fargate as the configured fallback order, after applying operation, input size, and timeout limits.
+
+With enough comparable observations for each eligible configuration, Fastest compares estimated end-to-end time,
+Cheapest compares cost, and Balanced adds weighted time and cost ratios. The v1 weights are equal. The denominators
+are the fastest time and the lowest positive cost. Comparable observations match the operation version, runtime
+configuration, and input size band. A new profile is installed through a migration with new IDs and versions for any
+changed policy, tariffs, or runtime configurations. Existing runs continue to use their pinned profile.
+
+The local example shares Auth's browser origin at port 3000. In development, sign in through Auth on the configured
+hostname, then use **Try it out** from the Runs Swagger UI on the same hostname at port 3004. In production, the
+configured `APP_ORIGIN` is required. Origin failures return `403 ORIGIN_FORBIDDEN`.
+
+With the executor built in the sibling checkout, run `npm run test:runs:local` for the PostgreSQL and HTTP integration
+test. Set `BE06_EXECUTOR_DIST` to the executor's `dist` directory if the checkout is elsewhere.
+
+### AWS delivery
+
+Set `AWS_STATE_MACHINE_ARN` and `AWS_EXECUTOR_TOKEN` in the Runs environment to enable AWS delivery for
+new runs. Run the migrations and activate the CSV selection profile for the deployed executor stack.
+The deployment and acceptance procedures are in the [executor runbook](https://github.com/andreikanavalausdc/visual-cloud-executors/blob/main/infra/README.md).
+
+Runs pins the state machine ARN when it accepts a run and stores the selected environment on each attempt.
+Delivery uses a Standard execution named by the attempt UUID. The private claim endpoint issues the CSV job
+once, to the selected environment. Runs verifies the output registered in Uploads and can use it even if the
+Step Functions callback was lost. Runs created before AWS was enabled keep local delivery.
+
+### Measurements and modeled cost
+
+`GET /api/v1/runs/:id` and the run's SSE snapshots include `measurements` after completion. The node details endpoint
+includes the observations for each attempt. Missing fields are `null`. Partial import fills empty fields and preserves
+recorded values, including zero. After completion, a supplement creates a new revision that can be replayed over SSE.
+
+Run duration is server time from acceptance to completion. The executor measures attempt processing from input
+retrieval through output registration. CPU seconds use the process CPU delta during CSV computation. Peak memory and
+billed duration are imported when supported by provider evidence. The AWS executor runbook explains correlation.
+
+Charges use allocated CPU and memory from the selected configuration and the tariff version pinned to the run.
+Lambda and Fargate require the observed billed duration. Worker active cost uses measured processing time. Model v2
+also charges a share of the Worker pool's idle cost and one overhead charge per run. Each attempt includes the
+configured dispatch charge. The supplied tariffs are synthetic USD. The calculation uses modeled charges and excludes
+storage, transfer, logging and hosting. Existing model v1 runs retain their original scope, which excludes Worker idle.
+
+To supplement a dispatched attempt, put the observation in a JSON file and run the importer with the Runs database
+settings. Include only fields supported by evidence. The same import can be replayed.
+
+```json
+{
+  "kind": "attempt",
+  "attempt_id": "f70e126a-e63a-4f69-8e04-4a119c04a927",
+  "measurement": {
+    "processing_ms": 32,
+    "actual_cpu_microseconds": 5200,
+    "peak_memory_bytes": 78643200,
+    "billed_ms": 100
+  }
+}
+```
+
+```bash
+npx nx run runs:build
+node --env-file=envs/.env.runs dist/apps/runs/tools/runs/record-measurements.js observation.json
+```
+
+For Worker accounting, use a dedicated Worker pool per state machine ARN. Submit a complete, elapsed window
+with observed `provisioned_worker_ms` summed across active replicas. Each affected run must be terminal,
+and all its claimed Worker attempts must fall within that window and have processing observations under the same rates.
+Use nonoverlapping windows. The importer deducts active processing time from provisioned time, prices the remainder,
+and allocates it in proportion to measured processing time. It assigns any fractional nano-unit residual
+deterministically. A window with no work retains the entire idle charge as unallocated infrastructure cost. A
+run's `modeled_cost` already includes its `allocated_idle_cost`.
+
+```json
+{
+  "kind": "worker_window",
+  "window": {
+    "state_machine_arn": "arn:aws:states:eu-central-1:123456789012:stateMachine:visual-cloud-attempts",
+    "selection_profile_id": "40cd3a08-785a-4c0f-b321-431f08fa9d9a",
+    "starts_at": "2026-12-07T10:00:00.000Z",
+    "ends_at": "2026-12-07T10:05:00.000Z",
+    "provisioned_worker_ms": 300000
+  }
+}
+```
+
+Use the selection profile ID printed by `activate-aws-profile.js` for the Worker pool. Reimporting an identical
+window returns its existing ID and cost.
+
+See the [BE-11 CSV runtime comparison](csv-research.md) for study commands.

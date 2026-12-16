@@ -1,4 +1,4 @@
-import type { Operation } from '../../run/contracts/run.types';
+import type { Operation } from '../../run/contracts/operation.types';
 import { computeCostNano } from '../../run/helpers/calculate-runtime-cost.helper';
 import type {
   DecisionCandidate,
@@ -43,11 +43,6 @@ function modeledMsPerByte(definition: Definition, runtime: Runtime, operation: O
   return (
     (policy.referenceMs / policy.referenceBytes) * policy.operationFactors[operation.code] * runtime.processingFactor
   );
-}
-
-export function formatCost(nano: bigint): string {
-  const scale = 1_000_000_000n;
-  return (nano / scale).toString() + '.' + (nano % scale).toString().padStart(9, '0');
 }
 
 function estimateRuntime(definition: Definition, runtime: Runtime, operation: Operation, inputBytes: number): Estimate {

@@ -1,4 +1,4 @@
-import type { UploadSnapshot } from '../contracts/run.types';
+import type { UploadSnapshot } from '../contracts/source-snapshots';
 
 export type RunUploadRTO = Omit<UploadSnapshot, 'availability' | 'state'> &
   (

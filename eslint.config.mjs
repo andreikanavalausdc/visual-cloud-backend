@@ -55,19 +55,19 @@ export default defineConfig(
     },
   },
   {
-    files: ['**/*.{controller,handler,mapper,service}.ts'],
+    files: ['**/*.{client,controller,handler,mapper,service}.{ts,cts,mts}'],
     rules: {
       '@typescript-eslint/explicit-module-boundary-types': 'error',
     },
   },
   {
-    files: ['**/*.{spec,test}.ts'],
+    files: ['**/*.{spec,test}.{ts,cts,mts}'],
     rules: {
       '@typescript-eslint/no-explicit-any': 'off',
     },
   },
   {
-    files: ['**/*.types.test.ts'],
+    files: ['**/*.types.test.{ts,cts,mts}'],
     rules: {
       '@typescript-eslint/ban-ts-comment': ['error', { 'ts-expect-error': 'allow-with-description' }],
     },

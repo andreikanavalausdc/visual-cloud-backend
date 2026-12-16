@@ -1,7 +1,9 @@
 import { z } from 'zod';
 
 import { stateMachineArn } from '../../../apps/runs/src/configs/schema.config';
-import { operation, runStatus, workflowGraph } from '../../../apps/runs/src/domain/run/contracts/run.types';
+import { operation } from '../../../apps/runs/src/domain/run/contracts/operation.types';
+import { runStatus } from '../../../apps/runs/src/domain/run/contracts/run-status.types';
+import { workflowGraph } from '../../../apps/runs/src/domain/run/contracts/source-snapshots';
 import {
   predictedCostPattern,
   runtimeEnvironment,

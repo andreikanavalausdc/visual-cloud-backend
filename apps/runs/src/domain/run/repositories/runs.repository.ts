@@ -6,39 +6,24 @@ import { DataSource } from 'typeorm';
 import { z } from 'zod';
 
 import type { RuntimeEnvironment } from '../../selection/contracts/selection.types';
-import { SelectionService } from '../../selection/services/selection.service';
+import type { ClaimedAttempt, CompletedAttempt } from '../contracts/attempt.types';
 import type { AttemptJobSource, ClaimAwsAttemptInput, DispatchableAttempt } from '../contracts/attempt-dispatch.types';
 import { attemptJobSource, awsAttemptWindowSeconds, dispatchableAttempt } from '../contracts/attempt-dispatch.types';
-import type {
-  AcceptedRun,
-  ClaimedAttempt,
-  CompletedAttempt,
-  CreateRunInput,
-  CreateRunSnapshot,
-  CsvDelimiter,
-  Operation,
-  RunEventsParams,
-  RunParams,
-  RunRequestParams,
-  RunSnapshot,
-  UploadSnapshot,
-} from '../contracts/run.types';
-import {
-  acceptedRun,
-  executionSnapshot,
-  operation,
-  runEventsBatchSize,
-  runPriority,
-  runSnapshot,
-  storedRunSnapshot,
-} from '../contracts/run.types';
+import type { CreateRunInput, CreateRunSnapshot } from '../contracts/inputs/create-run.input';
 import type {
   CloseWorkerObservationWindowInput,
   RecordAttemptObservationInput,
-} from '../contracts/run-measurements.types';
+} from '../contracts/inputs/run-measurement.input';
+import type { CsvDelimiter, Operation } from '../contracts/operation.types';
+import { operation } from '../contracts/operation.types';
+import type { RunEventsParams, RunParams, RunRequestParams } from '../contracts/params/run.params';
+import { runEventsBatchSize } from '../contracts/params/run.params';
 import { runMeasurements } from '../contracts/run-measurements.types';
 import type { RunNode, RunNodeParams } from '../contracts/run-node.types';
 import { runNode } from '../contracts/run-node.types';
+import type { AcceptedRun, RunSnapshot } from '../contracts/run-snapshot.schema';
+import { acceptedRun, executionSnapshot, runSnapshot, storedRunSnapshot } from '../contracts/run-snapshot.schema';
+import { runPriority } from '../contracts/run-status.types';
 import { RunMeasurementsRepository } from './run-measurements.repository';
 
 const acceptedColumns = `
@@ -59,7 +44,6 @@ const leaseMilliseconds = 20_000;
 export class RunsRepository {
   constructor(
     private readonly database: DataSource,
-    private readonly selection: SelectionService,
     private readonly measurements: RunMeasurementsRepository,
   ) {}
 
@@ -75,77 +59,65 @@ export class RunsRepository {
     return acceptedRun.array().parse(rows)[0] ?? null;
   }
 
-  create(
+  transaction<T>(work: (manager: EntityManager) => Promise<T>): Promise<T> {
+    return this.database.transaction(work);
+  }
+
+  async findByRequestForUpdate(manager: EntityManager, params: RunRequestParams): Promise<AcceptedRun | null> {
+    await manager.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [
+      params.ownerId + ':' + params.workflowVersionId + ':' + params.requestKey,
+    ]);
+    return this.lookupRequest(manager, params);
+  }
+
+  async insertRun(
+    manager: EntityManager,
     input: CreateRunInput,
     snapshot: CreateRunSnapshot,
-    options?: { stateMachineArn?: string },
-  ): Promise<{ run: AcceptedRun; created: boolean }> {
-    return this.database.transaction(async (manager) => {
-      await manager.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [
-        input.ownerId + ':' + input.workflowVersionId + ':' + input.requestKey,
-      ]);
-      const existing = await this.lookupRequest(manager, input);
-      if (existing) {
-        return { run: existing, created: false };
-      }
+    profileId: string,
+    stateMachineArn: string | undefined,
+  ): Promise<{ run: AcceptedRun; first: { id: string; operation: Operation } }> {
+    const rows: unknown = await manager.query(
+      `INSERT INTO app.runs (id, owner_id, workflow_version_id, input_upload_id, request_key, priority,
+                            workflow_snapshot, input_snapshot, selection_profile_id, forecast_id, aws_state_machine_arn)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+       RETURNING ${acceptedColumns}`,
+      [
+        randomUUID(),
+        input.ownerId,
+        input.workflowVersionId,
+        input.inputUploadId,
+        input.requestKey,
+        input.priority,
+        snapshot.workflow,
+        snapshot.input,
+        profileId,
+        input.forecastId ?? null,
+        stateMachineArn ?? null,
+      ],
+    );
+    const [run] = acceptedRun.array().parse(rows);
+    if (!run) {
+      throw new Error('Created run record is missing');
+    }
 
-      const profile = await this.selection.resolveLaunchProfile(manager, input);
-      const rows: unknown = await manager.query(
-        `INSERT INTO app.runs (id, owner_id, workflow_version_id, input_upload_id, request_key, priority,
-                              workflow_snapshot, input_snapshot, selection_profile_id, forecast_id, aws_state_machine_arn)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-         RETURNING ${acceptedColumns}`,
-        [
-          randomUUID(),
-          input.ownerId,
-          input.workflowVersionId,
-          input.inputUploadId,
-          input.requestKey,
-          input.priority,
-          snapshot.workflow,
-          snapshot.input,
-          profile.id,
-          input.forecastId ?? null,
-          options?.stateMachineArn ?? null,
-        ],
-      );
-      const [run] = acceptedRun.array().parse(rows);
-      if (!run) {
-        throw new Error('Created run record is missing');
-      }
-
-      const steps = snapshot.steps.map((step, position) => ({
-        id: randomUUID(),
-        node_id: step.nodeId,
-        position,
-        operation: step.operation,
-      }));
-      const first = steps[0];
-      if (!first) {
-        throw new Error('Cannot create a run without blocks');
-      }
-      await manager.query(
-        `INSERT INTO app.node_executions (id, run_id, node_id, position, operation)
-         SELECT id, $1, node_id, position, operation
-         FROM JSONB_TO_RECORDSET($2::jsonb) AS step(id uuid, node_id uuid, position integer, operation jsonb)`,
-        [run.id, JSON.stringify(steps)],
-      );
-      const failure = await this.prepareBlock(manager, {
-        runId: run.id,
-        executionId: first.id,
-        position: 0,
-        operation: first.operation,
-        priority: input.priority,
-        profileId: profile.id,
-        upload: snapshot.input,
-        delimiter: ',',
-      });
-      if (failure) {
-        await this.measurements.refreshRunMeasurement(manager, run.id);
-      }
-      await this.recordSnapshot(manager, run.id);
-      return { run: failure ? { ...run, status: 'FAILED' } : run, created: true };
-    });
+    const steps = snapshot.steps.map((step, position) => ({
+      id: randomUUID(),
+      node_id: step.nodeId,
+      position,
+      operation: step.operation,
+    }));
+    const first = steps[0];
+    if (!first) {
+      throw new Error('Cannot create a run without blocks');
+    }
+    await manager.query(
+      `INSERT INTO app.node_executions (id, run_id, node_id, position, operation)
+       SELECT id, $1, node_id, position, operation
+       FROM JSONB_TO_RECORDSET($2::jsonb) AS step(id uuid, node_id uuid, position integer, operation jsonb)`,
+      [run.id, JSON.stringify(steps)],
+    );
+    return { run, first };
   }
 
   getSnapshot(params: RunParams): Promise<RunSnapshot | null> {
@@ -205,7 +177,7 @@ export class RunsRepository {
     };
   }
 
-  private async recordSnapshot(manager: EntityManager, id: string): Promise<void> {
+  async recordSnapshot(manager: EntityManager, id: string): Promise<void> {
     const snapshot = await this.readSnapshot(manager, { id });
     if (!snapshot) {
       throw new Error('Cannot record a snapshot for a missing run');
@@ -418,71 +390,64 @@ export class RunsRepository {
     });
   }
 
-  completeAttempt(
+  async finishClaimedAttempt(
+    manager: EntityManager,
     attempt: DispatchableAttempt,
     result: CompletedAttempt,
-    outputDelimiter: CsvDelimiter,
-  ): Promise<void> {
-    return this.database.transaction(async (manager) => {
-      if (!(await this.lockClaim(manager, attempt))) {
-        return;
-      }
+  ): Promise<boolean> {
+    if (!(await this.lockClaim(manager, attempt))) {
+      return false;
+    }
 
-      await manager.query('SELECT id FROM app.runs WHERE id = $1 FOR UPDATE', [attempt.runId]);
-      const succeeded = result.outcome === 'SUCCEEDED';
-      await manager.query(
-        `UPDATE app.task_attempts SET status = $2, finished_at = clock_timestamp(), output = $3 WHERE id = $1`,
-        [attempt.id, result.outcome, succeeded ? result.output : null],
-      );
-      if (attempt.stateMachineArn) {
-        await this.measurements.ensureAttemptMeasurement(manager, attempt.id);
-      }
-      await manager.query(`UPDATE app.node_executions SET status = $2, status_reason = $3 WHERE id = $1`, [
-        attempt.executionId,
-        result.outcome,
-        succeeded ? null : result.code,
-      ]);
-      await manager.query(`UPDATE app.run_outbox SET delivered_at = NOW(), lease_token = NULL WHERE attempt_id = $1`, [
-        attempt.id,
-      ]);
+    await manager.query('SELECT id FROM app.runs WHERE id = $1 FOR UPDATE', [attempt.runId]);
+    const succeeded = result.outcome === 'SUCCEEDED';
+    await manager.query(
+      `UPDATE app.task_attempts SET status = $2, finished_at = clock_timestamp(), output = $3 WHERE id = $1`,
+      [attempt.id, result.outcome, succeeded ? result.output : null],
+    );
+    if (attempt.stateMachineArn) {
+      await this.measurements.ensureAttemptMeasurement(manager, attempt.id);
+    }
+    await manager.query(`UPDATE app.node_executions SET status = $2, status_reason = $3 WHERE id = $1`, [
+      attempt.executionId,
+      result.outcome,
+      succeeded ? null : result.code,
+    ]);
+    await manager.query(`UPDATE app.run_outbox SET delivered_at = NOW(), lease_token = NULL WHERE attempt_id = $1`, [
+      attempt.id,
+    ]);
 
-      if (!succeeded) {
-        await this.failRun(manager, attempt, result);
-        await this.measurements.refreshRunMeasurement(manager, attempt.runId);
-        await this.recordSnapshot(manager, attempt.runId);
-        return;
-      }
+    return true;
+  }
 
-      const rows: unknown = await manager.query(
-        `SELECT node.id, node.operation, run.priority, run.selection_profile_id AS "profileId"
-         FROM app.node_executions AS node JOIN app.runs AS run ON run.id = node.run_id
-         WHERE node.run_id = $1 AND node.position = $2`,
-        [attempt.runId, attempt.position + 1],
-      );
-      const [next] = nextExecution.parse(rows);
-      if (next) {
-        const failure = await this.prepareBlock(manager, {
-          runId: attempt.runId,
-          executionId: next.id,
-          position: attempt.position + 1,
-          operation: next.operation,
-          priority: next.priority,
-          profileId: next.profileId,
-          upload: result.output,
-          delimiter: outputDelimiter,
-        });
-        if (!failure) {
-          await manager.query('UPDATE app.runs SET revision = revision + 1 WHERE id = $1', [attempt.runId]);
-        }
-      } else {
-        await manager.query(
-          `UPDATE app.runs SET status = 'SUCCEEDED', finished_at = clock_timestamp(), revision = revision + 1 WHERE id = $1`,
-          [attempt.runId],
-        );
-      }
-      await this.measurements.refreshRunMeasurement(manager, attempt.runId);
-      await this.recordSnapshot(manager, attempt.runId);
-    });
+  async findNextExecution(
+    manager: EntityManager,
+    attempt: ClaimedAttempt,
+  ): Promise<z.infer<typeof nextExecution>[number] | undefined> {
+    const rows: unknown = await manager.query(
+      `SELECT node.id, node.operation, run.priority, run.selection_profile_id AS "profileId"
+       FROM app.node_executions AS node JOIN app.runs AS run ON run.id = node.run_id
+       WHERE node.run_id = $1 AND node.position = $2`,
+      [attempt.runId, attempt.position + 1],
+    );
+    const [next] = nextExecution.parse(rows);
+    return next;
+  }
+
+  async incrementRevision(manager: EntityManager, runId: string): Promise<void> {
+    await manager.query('UPDATE app.runs SET revision = revision + 1 WHERE id = $1', [runId]);
+  }
+
+  async markSucceeded(manager: EntityManager, runId: string): Promise<void> {
+    await manager.query(
+      "UPDATE app.runs SET status = 'SUCCEEDED', finished_at = clock_timestamp(), revision = revision + 1 WHERE id = $1",
+      [runId],
+    );
+  }
+
+  async refreshMeasurementsAndRecordSnapshot(manager: EntityManager, runId: string): Promise<void> {
+    await this.measurements.refreshRunMeasurement(manager, runId);
+    await this.recordSnapshot(manager, runId);
   }
 
   retryAttempt(attempt: ClaimedAttempt): Promise<void> {
@@ -502,7 +467,7 @@ export class RunsRepository {
     });
   }
 
-  private async failRun(
+  async failRun(
     manager: EntityManager,
     params: { runId: string; position: number },
     error: { code: string; message: string },
@@ -519,55 +484,43 @@ export class RunsRepository {
     );
   }
 
-  private async prepareBlock(
+  async failBlock(
+    manager: EntityManager,
+    params: { runId: string; executionId: string; position: number },
+    error: { code: string; message: string },
+  ): Promise<void> {
+    await manager.query("UPDATE app.node_executions SET status = 'FAILED', status_reason = $2 WHERE id = $1", [
+      params.executionId,
+      error.code,
+    ]);
+    await this.failRun(manager, params, error);
+  }
+
+  async enqueueAttempt(
     manager: EntityManager,
     params: {
-      runId: string;
       executionId: string;
-      position: number;
-      upload: UploadSnapshot;
+      inputUploadId: string;
       delimiter: CsvDelimiter;
-      operation: Operation;
-      priority: z.infer<typeof runPriority>;
-      profileId: string | null;
+      decisionId: string | null;
+      runtimeEnvironment: RuntimeEnvironment | null;
     },
-  ): Promise<boolean> {
-    let decisionId: string | null = null;
-    let runtimeEnvironment: string | null = null;
-    if (params.profileId) {
-      const decision = await this.selection.selectRuntime(manager, {
-        executionId: params.executionId,
-        attempt: 1,
-        input: params.upload,
-        operation: params.operation,
-        priority: params.priority,
-        profileId: params.profileId,
-      });
-      if (decision.failureCode) {
-        await manager.query("UPDATE app.node_executions SET status = 'FAILED', status_reason = $2 WHERE id = $1", [
-          params.executionId,
-          decision.failureCode,
-        ]);
-        await this.failRun(manager, params, { code: decision.failureCode, message: decision.explanation });
-        return true;
-      }
-      decisionId = decision.id;
-      const candidate = decision.candidates.find((item) => item.id === decision.selectedCandidateId);
-      if (!candidate?.eligible) {
-        throw new Error('Stored selection has no eligible runtime');
-      }
-      runtimeEnvironment = candidate.runtimeConfiguration.environment;
-    }
-
+  ): Promise<void> {
     const attemptId = randomUUID();
     await manager.query(
       `INSERT INTO app.task_attempts
          (id, execution_id, input_upload_id, input_delimiter, selection_decision_id, runtime_environment)
        VALUES ($1, $2, $3, $4, $5, $6)`,
-      [attemptId, params.executionId, params.upload.id, params.delimiter, decisionId, runtimeEnvironment],
+      [
+        attemptId,
+        params.executionId,
+        params.inputUploadId,
+        params.delimiter,
+        params.decisionId,
+        params.runtimeEnvironment,
+      ],
     );
     await manager.query('INSERT INTO app.run_outbox (attempt_id) VALUES ($1)', [attemptId]);
-    return false;
   }
 
   private async lockClaim(manager: EntityManager, attempt: ClaimedAttempt): Promise<boolean> {

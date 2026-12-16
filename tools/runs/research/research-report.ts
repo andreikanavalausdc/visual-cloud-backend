@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 
 import type { SelectionProfile } from '../../../apps/runs/src/domain/selection/contracts/selection.types';
-import { formatCost } from '../../../apps/runs/src/domain/selection/services/runtime-predictor';
+import { formatCost } from '../../../apps/runs/src/domain/selection/helpers/format-cost.helper';
 import type { Cohort, Condition, Plan } from './csv-protocol';
 import type { Observation, Trial } from './research-store';
 

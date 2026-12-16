@@ -3,19 +3,35 @@ import { readFile } from 'node:fs/promises';
 import { z } from 'zod';
 
 import { runsDataSource } from '../../apps/runs/src/configs/runs-data-source';
-import { resourceId } from '../../apps/runs/src/domain/run/contracts/run.types';
-import {
-  attemptObservationDTO,
-  workerObservationWindowDTO,
-} from '../../apps/runs/src/domain/run/contracts/run-measurements.types';
-import {
-  RunMeasurementsRepository,
-  WorkerObservationWindowError,
-} from '../../apps/runs/src/domain/run/repositories/run-measurements.repository';
+import { stateMachineArn } from '../../apps/runs/src/configs/schema.config';
+import { resourceId } from '../../apps/runs/src/domain/run/contracts/run-identity.schema';
+import { WorkerObservationWindowError } from '../../apps/runs/src/domain/run/exceptions/run.error';
+import { RunMeasurementsRepository } from '../../apps/runs/src/domain/run/repositories/run-measurements.repository';
 import { RunsRepository } from '../../apps/runs/src/domain/run/repositories/runs.repository';
-import { SelectionRepository } from '../../apps/runs/src/domain/selection/repositories/selection.repository';
-import { SelectionService } from '../../apps/runs/src/domain/selection/services/selection.service';
 import { databaseEnvironment } from '../../libs/shared/src/configs/database.config';
+
+const duration = z.int().nonnegative();
+const optionalDuration = duration.optional();
+const timestamp = z.iso.datetime();
+
+const attemptObservationDTO = z
+  .strictObject({
+    processing_ms: optionalDuration,
+    actual_cpu_microseconds: optionalDuration,
+    peak_memory_bytes: optionalDuration,
+    billed_ms: optionalDuration,
+  })
+  .refine((value) => Object.values(value).some((field) => field !== undefined));
+
+const workerObservationWindowDTO = z
+  .strictObject({
+    state_machine_arn: stateMachineArn,
+    selection_profile_id: z.uuid(),
+    starts_at: timestamp,
+    ends_at: timestamp,
+    provisioned_worker_ms: duration,
+  })
+  .refine(({ starts_at, ends_at }) => Date.parse(starts_at) < Date.parse(ends_at));
 
 const observationDocument = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('attempt'), attempt_id: resourceId, measurement: attemptObservationDTO }),
@@ -31,8 +47,7 @@ async function main(): Promise<void> {
   const document = observationDocument.parse(payload);
   const database = await runsDataSource(databaseEnvironment.parse(process.env)).initialize();
   try {
-    const selection = new SelectionService(database, new SelectionRepository());
-    const runs = new RunsRepository(database, selection, new RunMeasurementsRepository());
+    const runs = new RunsRepository(database, new RunMeasurementsRepository());
     if (document.kind === 'attempt') {
       const { measurement } = document;
       const accepted = await runs.recordAttemptObservation(
