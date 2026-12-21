@@ -3,11 +3,13 @@ import { setTimeout } from 'node:timers/promises';
 import type { EntityManager } from 'typeorm';
 
 import type { SelectionProfile } from '../../../apps/runs/src/domain/selection/contracts/selection.types';
-import type { Condition, Fixture, Plan } from './csv-protocol';
-import { modeDefinition, sha256 } from './csv-protocol';
+import { matchesExecutionRoute } from './attempt-evidence';
+import { collectImageEvidence } from './collect-image-evidence';
 import type { ResearchClient, RunEvidence } from './research-client';
 import type { Observation, Trial } from './research-store';
 import { findRun, readDeliveries } from './research-store';
+import type { Condition, Fixture, Plan } from './study-protocol';
+import { modeDefinition, sha256 } from './study-protocol';
 
 interface CollectTrialParams {
   plan: Plan;
@@ -39,11 +41,12 @@ export async function collectTrial(params: CollectTrialParams, errors: string[] 
     deliveries: previous?.deliveries ?? [],
     matchingConfiguration: previous?.matchingConfiguration ?? false,
     verification: previous?.verification ?? 'UNVERIFIED',
+    imageChecks: previous?.imageChecks,
     outputSha256: previous?.outputSha256 ?? null,
     errors,
   };
   const deadline = Date.now() + (params.wait ? plan.timing.terminalTimeoutMs : 0);
-  const { fixed, priority } = modeDefinition[condition.mode];
+  const { priority } = modeDefinition[condition.mode];
   try {
     const stored = await findRun(manager, plan, trial.requestKey);
     if (!stored) {
@@ -70,7 +73,7 @@ export async function collectTrial(params: CollectTrialParams, errors: string[] 
       errors.push('Run did not reach a terminal state within the protocol deadline');
     }
 
-    const { policy, runtimes, costModel } = profile.definition;
+    const { policy, costModel } = profile.definition;
     const model = snapshot.measurements?.cost_model;
     const matchingCost = model
       ? model.id === costModel.id && model.version === costModel.version && model.currency === costModel.currency
@@ -97,27 +100,15 @@ export async function collectTrial(params: CollectTrialParams, errors: string[] 
     }
     result.nodes = [...nodeEvidence.values()];
     if (result.snapshot.run.status === 'SUCCEEDED') {
-      const claimed = new Map(result.deliveries.map((item) => [item.attemptId, item]));
       result.matchingConfiguration =
         matchingRun &&
         matchingSnapshot &&
         result.nodes.length === plan.operations.length &&
-        result.nodes.every((node) => {
-          const attempt = node.attempts[0];
-          const decision = node.decisions.find((item) => item.id === attempt?.selection_decision_id);
-          const selected = decision?.candidates.find(
-            (item) => item.id === decision.selected_candidate_id,
-          )?.runtime_configuration;
-          const delivery = attempt && claimed.get(attempt.id);
-          return (
-            decision?.policy_version.id === policy.id &&
-            selected !== undefined &&
-            runtimes.some(({ id, environment }) => selected.id === id && selected.environment === environment) &&
-            delivery?.claimedAt != null &&
-            delivery.environment === selected.environment &&
-            (fixed === null || delivery.environment === fixed)
-          );
-        });
+        matchesExecutionRoute(result, profile, condition.mode);
+      if ('image' in fixture) {
+        await collectImageEvidence(result, trial.observations, plan, fixture, client);
+        return result;
+      }
       if (!result.matchingConfiguration) {
         errors.push('Selection, claim or cost-model evidence does not establish a comparable run');
       }
@@ -128,11 +119,11 @@ export async function collectTrial(params: CollectTrialParams, errors: string[] 
       } else if (previous?.snapshot?.results[0]?.upload.id !== output.upload.id || !previous.outputSha256) {
         result.verification = 'UNVERIFIED';
         result.outputSha256 = null;
-        result.outputSha256 = sha256(await client.download(output.upload.id));
-        result.verification = result.outputSha256 === fixture.expectedSha256 ? 'PASSED' : 'MISMATCH';
-        if (result.verification === 'MISMATCH') {
-          errors.push('Output bytes differ from the frozen reference CSV');
-        }
+        result.imageChecks = undefined;
+        const bytes = await client.download(output.upload.id);
+        result.verification = sha256(bytes) === fixture.expectedSha256 ? 'PASSED' : 'MISMATCH';
+        result.outputSha256 = sha256(bytes);
+        if (result.verification === 'MISMATCH') errors.push('Output differs from the frozen reference');
       }
     } else {
       result.matchingConfiguration = matchingRun && matchingSnapshot;

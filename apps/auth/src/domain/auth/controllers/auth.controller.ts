@@ -49,7 +49,7 @@ export class AuthController {
 
     const { user, token } = await this.auth.login(input.data, this.readToken(request)).catch(toAuthHttpError);
     response.cookie(this.cookieName, token, { ...this.cookieOptions, maxAge: sessionLifetimeMs });
-    return { user, capabilities: sessionCapabilities };
+    return { user, capabilities: this.capabilities() };
   }
 
   @Get('session')
@@ -57,7 +57,7 @@ export class AuthController {
   @ApiAuthSession()
   async session(@Req() request: Request): Promise<SessionRTO> {
     const user = await this.auth.session(this.readToken(request)).catch(toAuthHttpError);
-    return { user, capabilities: sessionCapabilities };
+    return { user, capabilities: this.capabilities() };
   }
 
   @Post('logout')
@@ -68,6 +68,12 @@ export class AuthController {
     this.requireBrowserOrigin(request);
     await this.auth.logout(this.readToken(request));
     response.clearCookie(this.cookieName, this.cookieOptions);
+  }
+
+  private capabilities(): SessionRTO['capabilities'] {
+    return this.settings.AUTH_ADVERTISE_IMAGES === 'false'
+      ? { ...sessionCapabilities, supported_input_kinds: ['CSV'], supported_image_formats: [] }
+      : sessionCapabilities;
   }
 
   private requireBrowserOrigin(request: Request): void {

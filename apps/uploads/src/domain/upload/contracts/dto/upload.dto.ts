@@ -6,7 +6,10 @@ export const uploadIdDTO = z.uuid().transform((id) => id.toLowerCase());
 
 export const createUploadDTO = z.strictObject({ upload_request_key: uploadIdDTO });
 export const uploadOwnerDTO = z.strictObject({ owner_id: uploadIdDTO });
-export const registerOutputDTO = uploadOwnerDTO.extend({ delimiter: z.enum([',', ';']).default(',') });
+export const registerOutputDTO = z.union([
+  uploadOwnerDTO.extend({ delimiter: z.enum([',', ';']).default(',') }),
+  uploadOwnerDTO.extend({ image_format: z.enum(['PNG', 'JPEG']) }),
+]);
 
 export const uploadFileDTO = z.object({
   originalname: z

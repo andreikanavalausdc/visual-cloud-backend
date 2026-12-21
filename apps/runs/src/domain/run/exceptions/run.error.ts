@@ -1,3 +1,4 @@
+export class InputKindMismatchError extends Error {}
 export class RunUnavailableError extends Error {}
 
 export class RunRequestKeyConflictError extends Error {}

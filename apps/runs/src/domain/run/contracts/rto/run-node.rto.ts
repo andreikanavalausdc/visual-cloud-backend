@@ -1,7 +1,7 @@
-import type { RunUploadRTO } from '../../helpers/map-upload-snapshot-to-upload-rto.helper';
 import type { Operation } from '../operation.types';
 import type { RunNode } from '../run-node.types';
 import type { AttemptMeasurementsRTO, CostModelRTO } from './run-measurements.rto';
+import type { RunUploadRTO } from './run-upload.rto';
 
 export interface RunNodeRTO {
   run_id: string;

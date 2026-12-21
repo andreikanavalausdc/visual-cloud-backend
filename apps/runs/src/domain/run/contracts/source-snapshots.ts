@@ -1,6 +1,7 @@
 import { z } from 'zod';
 
-import type { Operation } from './operation.types';
+import { csvFileMetadata, imageFileMetadata } from '../../../../../../libs/shared/src/contracts/file-metadata.contract';
+import { operationReference } from './operation.types';
 import { jsonObject } from './operation.types';
 
 export const workflowGraph = z.object({
@@ -25,12 +26,7 @@ export const workflowSnapshot = z.object({
   version: z.object({ id: z.uuid(), version: z.int().positive() }),
   graph: workflowGraph,
 });
-export const uploadSnapshot = z.object({
-  id: z.uuid(),
-  original_name: z.string(),
-  media_kind: z.literal('CSV'),
-  size_bytes: z.int().positive(),
-  decoded_pixels: z.null(),
+const uploadState = {
   state: z.literal('COMPLETE'),
   created_at: z.iso.datetime(),
   expires_at: z.iso.datetime().nullable(),
@@ -38,13 +34,20 @@ export const uploadSnapshot = z.object({
     z.object({ can_download: z.literal(true), reason: z.null() }),
     z.object({ can_download: z.literal(false), reason: z.literal('DOWNLOAD_NOT_AVAILABLE') }),
   ]),
-  validation: z.object({ state: z.literal('PASSED'), safe_message: z.null() }),
+};
+export const uploadSnapshot = z.discriminatedUnion('media_kind', [
+  csvFileMetadata.extend(uploadState),
+  imageFileMetadata.safeExtend(uploadState),
+]);
+export const publishedOperation = operationReference.extend({
+  id: z.uuid(),
+  input_kind: z.enum(['CSV', 'IMAGE']),
+  output_kind: z.enum(['CSV', 'IMAGE']),
 });
-
 export type WorkflowSnapshot = z.infer<typeof workflowSnapshot>;
 export type UploadSnapshot = z.infer<typeof uploadSnapshot>;
 
 export interface PublishedWorkflow {
   snapshot: WorkflowSnapshot;
-  operations: { id: string; code: Operation['code']; version: Operation['version'] }[];
+  operations: z.infer<typeof publishedOperation>[];
 }

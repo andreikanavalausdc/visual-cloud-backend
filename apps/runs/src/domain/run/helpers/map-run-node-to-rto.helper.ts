@@ -10,7 +10,10 @@ export function mapRunNodeToRTO(node: RunNode): RunNodeRTO {
     run_id: node.runId,
     execution_id: node.executionId,
     node_id: node.nodeId,
-    operation: node.operation,
+    operation:
+      node.operation.input_kind === 'IMAGE'
+        ? node.operation
+        : { ...node.operation, input_kind: 'CSV', output_kind: 'CSV' },
     status: node.status,
     status_reason: node.statusReason,
     decisions: node.decisions.map((decision) => ({

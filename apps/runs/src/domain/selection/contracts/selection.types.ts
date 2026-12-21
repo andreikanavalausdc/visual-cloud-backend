@@ -2,7 +2,7 @@ import { z } from 'zod';
 
 import type { CreateRunSnapshot } from '../../run/contracts/inputs/create-run.input';
 import type { Operation } from '../../run/contracts/operation.types';
-import { operation } from '../../run/contracts/operation.types';
+import { csvCode, operationReference } from '../../run/contracts/operation.types';
 import { runPriority } from '../../run/contracts/run-status.types';
 import type { UploadSnapshot } from '../../run/contracts/source-snapshots';
 import { costModelVersion, predictedCostPattern } from './cost-model.types';
@@ -24,12 +24,13 @@ export const selectionProfile = z.object({
   id: z.uuid(),
   definition: z.object({
     policy: version.extend({
+      imageModel: z.object({ baseMs: positiveInt, inputMsPerMP: positiveInt, outputMsPerMP: positiveInt }).optional(),
       balancedTimeWeight: z.number().min(0).max(1),
       minimumSamples: positiveInt,
       referenceBytes: positiveInt,
       referenceMs: positiveInt,
       workflowOverheadMs: nonnegativeInt,
-      operationFactors: z.record(operation.shape.code, z.number().positive()),
+      operationFactors: z.record(csvCode, z.number().positive()),
       fallbackOrder: runtimeEnvironment.array(),
     }),
     costModel: costModelVersion.extend({
@@ -38,7 +39,15 @@ export const selectionProfile = z.object({
     }),
     runtimes: runtimeConfiguration
       .extend({
-        operations: operation.pick({ code: true, version: true }).array(),
+        operations: operationReference.array(),
+        image: z
+          .object({
+            formats: z.enum(['PNG', 'JPEG']).array(),
+            maxPixels: positiveInt,
+            reserveMib: positiveInt,
+            bytesPerPixel: positiveInt,
+          })
+          .optional(),
         maxInputBytes: positiveInt,
         timeoutMs: positiveInt,
         overheadMs: nonnegativeInt,
@@ -52,7 +61,8 @@ export const selectionProfile = z.object({
       .object({
         id: z.uuid(),
         configurationId: z.uuid(),
-        operation: operation.pick({ code: true, version: true }),
+        operation: operationReference,
+        imageKey: z.string().optional(),
         minBytes: positiveInt,
         maxBytes: positiveInt,
         sampleCount: positiveInt,
@@ -71,7 +81,15 @@ export const evidence = z.enum(['MEASURED', 'LIMITED', 'UNAVAILABLE']);
 export { predictedCostPattern } from './cost-model.types';
 const money = z.string().regex(predictedCostPattern);
 export const forecastBlockReason = z.enum(['NO_ELIGIBLE_RUNTIME', 'FORECAST_UNAVAILABLE']);
-export const exclusionReason = z.enum(['OPERATION_UNSUPPORTED', 'INPUT_TOO_LARGE', 'TIMEOUT_EXCEEDED']);
+export const exclusionReason = z.enum([
+  'OPERATION_UNSUPPORTED',
+  'INPUT_TOO_LARGE',
+  'TIMEOUT_EXCEEDED',
+  'IMAGE_PIXEL_LIMIT_EXCEEDED',
+  'IMAGE_DIMENSION_LIMIT_EXCEEDED',
+  'MEMORY_LIMIT_EXCEEDED',
+  'IMAGE_FORMAT_UNSUPPORTED',
+]);
 const candidate = z.object({
   id: z.uuid(),
   runtimeConfiguration,

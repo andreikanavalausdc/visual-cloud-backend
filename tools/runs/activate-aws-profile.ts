@@ -9,6 +9,7 @@ import { databaseEnvironment } from '../../libs/shared/src/configs/database.conf
 
 const profileEnvironment = databaseEnvironment.extend({
   AWS_STATE_MACHINE_ARN: stateMachineArn,
+  AWS_ENABLE_IMAGES: z.enum(['true', 'false']).default('false'),
   AWS_FIXED_TEST_ENVIRONMENT: runtimeEnvironment.optional(),
 });
 const csvProfileId = '16707cf1-7f6a-4f20-8d46-000000000010';
@@ -21,11 +22,11 @@ async function main(): Promise<void> {
     const profileId = await database.transaction(async (manager) => {
       await manager.query("SELECT pg_advisory_xact_lock(hashtext('app.selection_profiles.activation'))");
       const rows: unknown = await manager.query('SELECT id, definition FROM app.selection_profiles WHERE id = $1', [
-        csvProfileId,
+        settings.AWS_ENABLE_IMAGES === 'true' ? '35411811-306b-43d2-be26-cb97f2649a04' : csvProfileId,
       ]);
       const [baseline] = selectionProfile.array().parse(rows);
       if (!baseline) {
-        throw new Error('CSV selection profile is missing');
+        throw new Error('Selection profile is missing');
       }
 
       const { AWS_FIXED_TEST_ENVIRONMENT: fixed } = settings;
@@ -45,7 +46,7 @@ async function main(): Promise<void> {
           policy: {
             ...baseline.definition.policy,
             id: randomUUID(),
-            version: 2,
+            version: settings.AWS_ENABLE_IMAGES === 'true' ? 5 : 2,
             fallbackOrder: fixed ? [fixed] : baseline.definition.policy.fallbackOrder,
           },
           runtimes: baseline.definition.runtimes
@@ -53,7 +54,7 @@ async function main(): Promise<void> {
             .map((runtime) => ({
               ...runtime,
               id: randomUUID(),
-              version: 2,
+              version: settings.AWS_ENABLE_IMAGES === 'true' ? 4 : 2,
               region,
               cpuUnits: runtime.environment === 'WORKER' ? 256 : runtime.cpuUnits,
             })),
@@ -66,13 +67,13 @@ async function main(): Promise<void> {
       ]);
       return profile.id;
     });
-    console.log('AWS CSV selection profile activated: ' + profileId);
+    console.log('AWS selection profile activated: ' + profileId);
   } finally {
     await database.destroy();
   }
 }
 
 main().catch(() => {
-  console.error('AWS CSV selection profile activation failed');
+  console.error('AWS selection profile activation failed');
   process.exitCode = 1;
 });

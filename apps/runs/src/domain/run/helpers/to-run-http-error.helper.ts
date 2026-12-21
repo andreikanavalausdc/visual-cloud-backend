@@ -1,12 +1,14 @@
 import { RequestError } from '../../../../../../libs/bootstrap/src/http';
 import { SelectionError } from '../../selection/exceptions/selection.error';
 import {
+  InputKindMismatchError,
   RunDependencyUnavailableError,
   RunRequestKeyConflictError,
   RunUnavailableError,
 } from '../exceptions/run.error';
 
 export function toRunHttpError(error: unknown): never {
+  if (error instanceof InputKindMismatchError) throw new RequestError('INPUT_KIND_MISMATCH');
   if (error instanceof RunUnavailableError) {
     throw new RequestError('RESOURCE_UNAVAILABLE');
   }

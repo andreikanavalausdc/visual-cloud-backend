@@ -1,1 +1,1 @@
-export const maxUploadBytes = 10 * 1024 * 1024;
+export { maxFileBytes as maxUploadBytes } from '../../../../../../libs/shared/src/contracts/file-metadata.contract';

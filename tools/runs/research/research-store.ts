@@ -11,8 +11,9 @@ import {
   selectionProfile,
 } from '../../../apps/runs/src/domain/selection/contracts/selection.types';
 import { SelectionRepository } from '../../../apps/runs/src/domain/selection/repositories/selection.repository';
-import type { Plan } from './csv-protocol';
+import { imageVerification } from './image-validation';
 import { nodeEvidence, runEvidence } from './research-client';
+import type { Plan } from './study-protocol';
 
 const selection = new SelectionRepository();
 const delivery = z.object({
@@ -28,6 +29,7 @@ const observation = z.object({
   deliveries: delivery.array(),
   matchingConfiguration: z.boolean(),
   verification: z.enum(['PASSED', 'MISMATCH', 'UNVERIFIED']),
+  imageChecks: imageVerification.optional(),
   outputSha256: z.string().nullable(),
   errors: z.string().array(),
 });
@@ -188,6 +190,9 @@ export async function readDeliveries(manager: EntityManager, runId: string): Pro
 export const frozenCalibration = z.object({
   planSha256: z.string(),
   frozenAt: z.iso.datetime(),
+  sourceObservations: z
+    .record(z.uuid(), z.object({ index: z.int().nonnegative(), sha256: z.string().regex(/^[a-f0-9]{64}$/) }))
+    .optional(),
   profile: selectionProfile,
   sources: z.record(z.uuid(), z.object({ runId: z.uuid(), attemptId: z.uuid(), requestKey: z.uuid() }).array()),
 });

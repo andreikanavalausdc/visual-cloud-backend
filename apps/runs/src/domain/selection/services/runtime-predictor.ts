@@ -1,3 +1,4 @@
+import { maxJpegSide } from '../../../../../../libs/shared/src/contracts/image.contract';
 import type { Operation } from '../../run/contracts/operation.types';
 import { computeCostNano } from '../../run/helpers/calculate-runtime-cost.helper';
 import type {
@@ -6,6 +7,8 @@ import type {
   RunPriority,
   SelectionProfile,
 } from '../contracts/selection.types';
+import type { ImageInput } from '../helpers/image-workload.helper';
+import { imageOutput, imageSampleKey } from '../helpers/image-workload.helper';
 
 type Definition = SelectionProfile['definition'];
 type Runtime = Definition['runtimes'][number];
@@ -14,6 +17,8 @@ interface PredictRuntimeParams {
   definition: Definition;
   operation: Operation;
   inputBytes: number;
+  inputSizeKnown?: boolean;
+  image?: ImageInput;
   priority: RunPriority;
 }
 
@@ -35,17 +40,32 @@ function isRankable(estimate: Estimate): estimate is RankedEstimate {
 }
 
 function supportsOperation(runtime: Runtime, operation: Operation): boolean {
-  return runtime.operations.some((item) => item.code === operation.code && item.version === operation.version);
+  return runtime.operations.some(
+    (item) =>
+      (item.input_kind ?? 'CSV') === (operation.input_kind ?? 'CSV') &&
+      item.code === operation.code &&
+      item.version === operation.version,
+  );
 }
 
 function modeledMsPerByte(definition: Definition, runtime: Runtime, operation: Operation): number {
+  if (operation.input_kind === 'IMAGE') throw new Error('Expected a CSV operation');
   const { policy } = definition;
   return (
     (policy.referenceMs / policy.referenceBytes) * policy.operationFactors[operation.code] * runtime.processingFactor
   );
 }
 
-function estimateRuntime(definition: Definition, runtime: Runtime, operation: Operation, inputBytes: number): Estimate {
+// Related inputs can compress differently. Keep estimates from much larger or
+// smaller compressed workloads out of the measured cohort.
+function withinImageSampleSize(bytes: number, sample: { minBytes: number; maxBytes: number }): boolean {
+  const byteTolerance = 1.25;
+  return sample.minBytes / byteTolerance <= bytes && bytes <= sample.maxBytes * byteTolerance;
+}
+
+function estimateRuntime(params: PredictRuntimeParams, runtime: Runtime): Estimate {
+  const { definition, operation, inputBytes, image } = params;
+  const imageKey = image && operation.input_kind === 'IMAGE' ? imageSampleKey(image, operation) : undefined;
   const { policy } = definition;
   const runtimeConfiguration: DecisionCandidate['runtimeConfiguration'] = {
     id: runtime.id,
@@ -56,18 +76,41 @@ function estimateRuntime(definition: Definition, runtime: Runtime, operation: Op
     cpuUnits: runtime.cpuUnits,
     memoryMib: runtime.memoryMib,
   };
-  const matching = definition.observations
+  const matching = (imageKey && params.inputSizeKnown === false ? [] : definition.observations)
     .filter(
       (sample) =>
         sample.configurationId === runtime.id &&
+        (sample.operation.input_kind ?? 'CSV') === (operation.input_kind ?? 'CSV') &&
         sample.operation.code === operation.code &&
         sample.operation.version === operation.version &&
-        sample.minBytes <= inputBytes &&
-        inputBytes <= sample.maxBytes,
+        (imageKey
+          ? sample.imageKey === imageKey && withinImageSampleSize(inputBytes, sample)
+          : sample.minBytes <= inputBytes && inputBytes <= sample.maxBytes),
     )
     .sort((left, right) => right.sampleCount - left.sampleCount || left.id.localeCompare(right.id))[0];
   const measured = matching !== undefined && matching.sampleCount >= policy.minimumSamples;
-  const modeledMs = inputBytes * modeledMsPerByte(definition, runtime, operation);
+  const model = policy.imageModel;
+  let modeledMs = 0;
+  let imageExclusion: DecisionCandidate['exclusionReason'] = null;
+  if (operation.input_kind === 'IMAGE') {
+    const limits = runtime.image;
+    if (!image || !model || !limits) imageExclusion = 'OPERATION_UNSUPPORTED';
+    else {
+      const output = imageOutput(image, operation);
+      const pixels = image.width * image.height;
+      if (!limits.formats.includes(image.image_format) || !limits.formats.includes(output.image_format))
+        imageExclusion = 'IMAGE_FORMAT_UNSUPPORTED';
+      else if (output.image_format === 'JPEG' && (output.width > maxJpegSide || output.height > maxJpegSide))
+        imageExclusion = 'IMAGE_DIMENSION_LIMIT_EXCEEDED';
+      else if (pixels > limits.maxPixels) imageExclusion = 'IMAGE_PIXEL_LIMIT_EXCEEDED';
+      else if (pixels * limits.bytesPerPixel > (runtime.memoryMib - limits.reserveMib) * 1024 * 1024)
+        imageExclusion = 'MEMORY_LIMIT_EXCEEDED';
+      modeledMs =
+        (model.baseMs +
+          (pixels * model.inputMsPerMP + output.width * output.height * model.outputMsPerMP) / 1_000_000) *
+        runtime.processingFactor;
+    }
+  } else modeledMs = inputBytes * modeledMsPerByte(definition, runtime, operation);
   const processingMs = measured ? matching.medianProcessingMs : Math.max(1, Math.ceil(modeledMs));
   const predictedMs = measured ? matching.medianEndToEndMs : processingMs + runtime.overheadMs;
   let exclusionReason: DecisionCandidate['exclusionReason'] = null;
@@ -75,6 +118,8 @@ function estimateRuntime(definition: Definition, runtime: Runtime, operation: Op
     exclusionReason = 'OPERATION_UNSUPPORTED';
   } else if (inputBytes > runtime.maxInputBytes) {
     exclusionReason = 'INPUT_TOO_LARGE';
+  } else if (imageExclusion) {
+    exclusionReason = imageExclusion;
   } else if (processingMs > runtime.timeoutMs) {
     exclusionReason = 'TIMEOUT_EXCEEDED';
   }
@@ -111,8 +156,8 @@ function compareCost(left: RankedEstimate, right: RankedEstimate): number {
 }
 
 export function predictRuntime(params: PredictRuntimeParams): RuntimePrediction {
-  const { definition, operation, inputBytes, priority } = params;
-  const estimates = definition.runtimes.map((runtime) => estimateRuntime(definition, runtime, operation, inputBytes));
+  const { definition, priority } = params;
+  const estimates = definition.runtimes.map((runtime) => estimateRuntime(params, runtime));
   const eligible = estimates.filter((estimate) => estimate.eligible);
   const ranked = eligible.filter(isRankable);
   const complete =
@@ -166,14 +211,18 @@ export function predictRuntime(params: PredictRuntimeParams): RuntimePrediction 
     estimates,
     selected: null,
     isFallback: false,
-    explanation:
-      eligible.length === 0 ? 'No runtime supports this block input.' : 'No eligible fallback has a forecast.',
+    explanation: estimates.some((item) => item.exclusionReason === 'IMAGE_DIMENSION_LIMIT_EXCEEDED')
+      ? 'Resize the image to at most ' + maxJpegSide + ' pixels per side before JPEG export.'
+      : eligible.length === 0
+        ? 'No runtime supports this block input.'
+        : 'No eligible fallback has a forecast.',
     failureCode: eligible.length === 0 ? 'NO_ELIGIBLE_RUNTIME' : 'FORECAST_UNAVAILABLE',
   };
 }
 
 export function predictRuntimeAtAlternativeSize(params: PredictRuntimeParams): RuntimePrediction | null {
   const { definition, operation, inputBytes } = params;
+  if (operation.input_kind === 'IMAGE') return null;
   const runtimes = definition.runtimes.filter((runtime) => supportsOperation(runtime, operation));
   if (runtimes.length === 0) {
     return null;
@@ -189,6 +238,7 @@ export function predictRuntimeAtAlternativeSize(params: PredictRuntimeParams): R
   }
   for (const sample of definition.observations) {
     if (
+      sample.operation.input_kind !== 'IMAGE' &&
       sample.operation.code === operation.code &&
       sample.operation.version === operation.version &&
       runtimes.some((runtime) => runtime.id === sample.configurationId)

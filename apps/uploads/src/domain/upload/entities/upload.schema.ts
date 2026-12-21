@@ -5,7 +5,10 @@ export interface Upload {
   ownerId: string;
   storageKey: string;
   originalName: string;
-  mediaKind: 'CSV';
+  mediaKind: 'CSV' | 'IMAGE';
+  imageFormat: 'PNG' | 'JPEG' | null;
+  width: number | null;
+  height: number | null;
   sizeBytes: number;
   sha256: string;
   state: 'COMPLETE' | 'EXPIRED' | 'DELETED';
@@ -24,6 +27,9 @@ export const uploadSchema = new EntitySchema<Upload>({
     storageKey: { name: 'storage_key', type: 'uuid' },
     originalName: { name: 'original_name', type: 'text' },
     mediaKind: { name: 'media_kind', type: 'text' },
+    imageFormat: { name: 'image_format', type: 'text', nullable: true },
+    width: { type: 'integer', nullable: true },
+    height: { type: 'integer', nullable: true },
     sizeBytes: { name: 'size_bytes', type: 'integer' },
     sha256: { type: 'text' },
     state: { type: 'text' },

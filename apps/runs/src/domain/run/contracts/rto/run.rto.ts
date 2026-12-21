@@ -1,7 +1,7 @@
-import type { RunUploadRTO } from '../../helpers/map-upload-snapshot-to-upload-rto.helper';
 import type { AcceptedRun, RunSnapshot } from '../run-snapshot.schema';
 import type { WorkflowSnapshot } from '../source-snapshots';
 import type { RunMeasurementsRTO } from './run-measurements.rto';
+import type { RunUploadRTO } from './run-upload.rto';
 
 export interface AcceptedRunRTO {
   run_id: string;

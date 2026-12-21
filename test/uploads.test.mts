@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 
+import sharp from 'sharp';
 import { DataSource } from 'typeorm';
 import { z } from 'zod';
 
@@ -15,7 +16,9 @@ import uploadsApp from '../apps/uploads/src/app.module.js';
 import uploadsDatabase from '../apps/uploads/src/configs/uploads-data-source.js';
 import uploadTypes from '../apps/uploads/src/domain/upload/constants/upload.constants.js';
 import uploadsEntity from '../apps/uploads/src/domain/upload/entities/upload.schema.js';
+import uploadsRepository from '../apps/uploads/src/domain/upload/repositories/uploads.repository.js';
 import databaseConfig from '../libs/shared/src/configs/database.config.js';
+import { animatedPng, invalidPngs, splitPng } from './png-fixtures.mjs';
 
 const uploadResponse = z.object({
   id: z.uuid(),
@@ -89,7 +92,7 @@ await test('BE-05 Uploads over HTTP, PostgreSQL and a private file directory', a
   });
 
   await db.initialize();
-  assert.equal((await db.runMigrations()).length, 1);
+  assert.equal((await db.runMigrations()).length, 2);
   assert.equal((await db.runMigrations()).length, 0);
   const uploads = db.getRepository(uploadsEntity.uploadSchema);
   const appOrigin = 'http://127.0.0.1:3800';
@@ -393,5 +396,69 @@ await test('BE-05 Uploads over HTTP, PostgreSQL and a private file directory', a
       'RESOURCE_UNAVAILABLE',
     );
     assert.equal(await uploads.countBy({ sourceAttemptId: attemptId }), 1);
+  });
+  await t.test('recovers the committed image when the publish acknowledgement is lost', async (subtest) => {
+    const repository = app.get(uploadsRepository.UploadsRepository);
+    const publish = repository.publish.bind(repository);
+    subtest.mock.method(repository, 'publish', async (input: Parameters<typeof publish>[0]) => {
+      await publish(input);
+      throw new Error('Acknowledgement lost after commit');
+    });
+    const key = randomUUID();
+    await assertError(await send(key, Buffer.from(splitPng), 'published.png'), 503, 'SERVICE_UNAVAILABLE');
+    subtest.mock.restoreAll();
+    const row = await uploads.findOneByOrFail({ ownerId, uploadRequestKey: key });
+    const recovered = await send(key, Buffer.from(splitPng), 'published.png');
+    assert.equal(recovered.status, 201);
+    assert.equal(z.object({ id: z.uuid() }).parse(await recovered.json()).id, row.id);
+    assert.deepEqual(await readFile(join(storageDir, row.storageKey + '.png')), splitPng);
+  });
+
+  await t.test('requires a complete static PNG with valid chunk checksums', async () => {
+    assert.equal((await send(randomUUID(), Buffer.from(splitPng), 'split.png')).status, 201);
+    await assertError(
+      await send(randomUUID(), Buffer.from(animatedPng), 'two-frames.png'),
+      422,
+      'IMAGE_ANIMATION_UNSUPPORTED',
+    );
+    for (const invalid of invalidPngs) {
+      await assertError(await send(randomUUID(), Buffer.from(invalid), 'invalid.png'), 422, 'IMAGE_INVALID');
+    }
+  });
+  await t.test('validates decoded dimensions, bytes and animation before publishing', async () => {
+    const image = async (width: number) =>
+      sharp({ create: { width, height: 4000, channels: 3, background: 'teal' } })
+        .png()
+        .toBuffer();
+    const max = await image(5000);
+    const key = randomUUID();
+    const accepted = await send(key, Buffer.from(max), 'limit.png');
+    assert.equal(accepted.status, 201);
+    const schema = z.object({
+      id: z.uuid(),
+      width: z.literal(5000),
+      height: z.literal(4000),
+      decoded_pixels: z.literal(20000000),
+      image_format: z.literal('PNG'),
+    });
+    const metadata = schema.parse(await accepted.json());
+    assert.deepEqual(schema.parse(await (await send(key, Buffer.from(max), 'limit.png')).json()), metadata);
+    await assertError(
+      await send(randomUUID(), Buffer.from(await image(5001)), 'over.png'),
+      422,
+      'IMAGE_PIXEL_LIMIT_EXCEEDED',
+    );
+    await assertError(
+      await send(randomUUID(), Buffer.from(max.subarray(0, max.length / 2)), 'broken.png'),
+      422,
+      'IMAGE_INVALID',
+    );
+    await assertError(await send(randomUUID(), Buffer.from(max), 'wrong.jpg'), 415, 'UNSUPPORTED_FILE_TYPE');
+    const animated = Buffer.concat([
+      max.subarray(0, 33),
+      Buffer.from('000000086163544c000000020000000000000000', 'hex'),
+      max.subarray(33),
+    ]);
+    await assertError(await send(randomUUID(), animated, 'animated.png'), 422, 'IMAGE_ANIMATION_UNSUPPORTED');
   });
 });

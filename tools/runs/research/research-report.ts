@@ -2,8 +2,15 @@ import { randomUUID } from 'node:crypto';
 
 import type { SelectionProfile } from '../../../apps/runs/src/domain/selection/contracts/selection.types';
 import { formatCost } from '../../../apps/runs/src/domain/selection/helpers/format-cost.helper';
-import type { Cohort, Condition, Plan } from './csv-protocol';
+import {
+  imageSampleKey,
+  matchesImageOutput,
+} from '../../../apps/runs/src/domain/selection/helpers/image-workload.helper';
+import type { ForecastArchiveAudit } from './forecast-archive';
+import { imageEvaluation } from './image-evaluation';
 import type { Observation, Trial } from './research-store';
+import type { Cohort, Condition, Plan } from './study-protocol';
+import { imageProtocolVersion } from './study-protocol';
 
 function median(values: number[]): number | null {
   const ordered = [...values].sort((left, right) => left - right);
@@ -125,7 +132,12 @@ function summarize(plan: Plan, condition: Condition, trials: Map<string, Trial>)
   };
 }
 
-export function buildReport(plan: Plan, trials: Map<string, Trial>, automaticProfile: SelectionProfile | null) {
+export function buildReport(
+  plan: Plan,
+  trials: Map<string, Trial>,
+  automaticProfile: SelectionProfile | null,
+  forecastArchive?: ForecastArchiveAudit,
+) {
   const costModel = plan.automaticTemplate.definition.costModel;
   const evaluation = plan.conditions
     .filter((item) => item.split === 'EVALUATION')
@@ -151,6 +163,9 @@ export function buildReport(plan: Plan, trials: Map<string, Trial>, automaticPro
     },
     evaluation,
     calibration,
+    ...(plan.protocol === imageProtocolVersion
+      ? { imageEvaluation: imageEvaluation(plan, trials), forecastArchive }
+      : {}),
   };
 }
 
@@ -159,7 +174,7 @@ type Report = ReturnType<typeof buildReport>;
 export function renderReport(report: Report): string {
   const { coverage } = report;
   const sections = [
-    '# BE-11 CSV runtime comparison',
+    report.protocol === 'BE-11-CSV-v1' ? '# BE-11 CSV runtime comparison' : '# BE-12 image runtime comparison',
     '',
     `Plan ${report.planId} · ${report.protocol} · ${report.deployment.dataOrigin}`,
     '',
@@ -169,6 +184,49 @@ export function renderReport(report: Report): string {
     '',
     'Duration is measured from acceptance to completion. The median and mean use correctly verified runs with the frozen configuration. For grouped arrivals, every planned submission in the group must have been accepted by Runs. Each metric shows its own sample count. See the [plan](plan.json) and [trial links and counters](report.json).',
   ];
+  if (report.forecastArchive) {
+    const missing = report.forecastArchive.forecasts.filter((row) => row.status !== 'VERIFIED');
+    sections.push(
+      '',
+      '## Archived forecasts',
+      '',
+      missing.length
+        ? 'Incomplete forecast archive. ' + missing.length + ' referenced forecasts are missing or invalid.'
+        : 'All ' + report.forecastArchive.forecasts.length + ' forecast references were verified.',
+      ...missing.map((row) => '- ' + row.requestKey + ' — ' + row.error),
+    );
+  }
+  if (report.imageEvaluation) {
+    const summary = report.imageEvaluation;
+    sections.push(
+      '',
+      '## Completeness and time / cost thresholds',
+      '',
+      summary.scope,
+      '',
+      summary.completeConditions +
+        ' of 24 image conditions have all required measurements. ' +
+        summary.passingImageWorkloadsV2 +
+        ' of 4 image workloads pass both v2 thresholds. The combined BA denominator is 8 workloads.',
+      '',
+      '| Size | Arrival | Time ratio | v2 cost ratio | Both at most 1.20 |',
+      '| --- | --- | ---: | ---: | --- |',
+      ...summary.workloads.map(
+        ({ volume, arrival, comparison }) =>
+          '| ' +
+          [
+            volume,
+            arrival,
+            comparison?.timeRatio.toFixed(5) ?? '—',
+            comparison?.costRatio.toFixed(5) ?? '—',
+            comparison ? (comparison.withinThresholdsV2 ? 'Yes' : 'No') : 'Incomplete or unavailable',
+          ].join(' | ') +
+          ' |',
+      ),
+      '',
+      'The JSON report includes minimum and maximum observations, sample counts and automatic fallback counts.',
+    );
+  }
   for (const [title, rows] of [
     ['Evaluation', report.evaluation],
     ['Calibration', report.calibration],
@@ -212,7 +270,7 @@ export function calibrate(
   const groups = new Map<
     string,
     {
-      fields: Pick<Sample, 'configurationId' | 'operation' | 'minBytes' | 'maxBytes'>;
+      fields: Pick<Sample, 'configurationId' | 'operation' | 'imageKey' | 'minBytes' | 'maxBytes'>;
       durations: { processingMs: number; endToEndMs: number; source: Source }[];
     }
   >();
@@ -238,11 +296,27 @@ export function calibrate(
           const { code, version } = node.operation;
           const configurationId = selected.runtime_configuration.id;
           const bytes = input.size_bytes;
-          const key = [configurationId, code, version, bytes].join('/');
+          let imageKey: string | undefined;
+          if (node.operation.input_kind === 'IMAGE') {
+            const { width, height, image_format } = input;
+            if (!width || !height || !image_format) continue;
+            const source = { width, height, image_format };
+            if (!attempt.output || !matchesImageOutput(source, node.operation, attempt.output)) continue;
+            imageKey = imageSampleKey(source, node.operation);
+          }
+          const key = [configurationId, node.operation.input_kind ?? 'CSV', code, version, imageKey ?? bytes].join('/');
           const group = groups.get(key) ?? {
-            fields: { configurationId, operation: { code, version }, minBytes: bytes, maxBytes: bytes },
+            fields: {
+              configurationId,
+              operation: { code, version, ...(imageKey ? { input_kind: node.operation.input_kind } : {}) },
+              imageKey,
+              minBytes: bytes,
+              maxBytes: bytes,
+            },
             durations: [],
           };
+          group.fields.minBytes = Math.min(group.fields.minBytes, bytes);
+          group.fields.maxBytes = Math.max(group.fields.maxBytes, bytes);
           group.durations.push({
             processingMs,
             endToEndMs,

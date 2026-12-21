@@ -1,3 +1,4 @@
+import { exportParameters, resizeParameters } from '../../../../../../libs/shared/src/contracts/image.contract';
 import type { GraphInput, OperationVersion, Parameters } from '../contracts/workflow.types';
 import type { GraphIssue } from '../exceptions/workflow.error';
 import { GraphValidationError } from '../exceptions/workflow.error';
@@ -42,17 +43,44 @@ export function validateGraph(graph: GraphInput, operations: OperationVersion[])
         nodeClientId: node.clientId,
       });
     } else {
-      if (operation.inputKind !== 'CSV' || operation.outputKind !== 'CSV') {
+      if (
+        operation.inputKind !== operation.outputKind ||
+        (operation.inputKind !== 'CSV' &&
+          !(
+            operation.inputKind === 'IMAGE' &&
+            operation.version === 1 &&
+            ['resize', 'export'].includes(operation.code)
+          ))
+      ) {
         issues.push({
           path: path + '.operation_version_id',
           code: 'OPERATION_UNAVAILABLE',
-          message: 'Only CSV operations can be added to a workflow',
+          message: 'Unsupported operation version',
           nodeClientId: node.clientId,
         });
       }
-      for (const issue of validateParameters(node.parameters, operation.parameterContract, path + '.parameters')) {
-        parameterIssues.push({ ...issue, nodeClientId: node.clientId });
-      }
+      const parameterPath = path + '.parameters';
+      const imageSchema =
+        operation.inputKind === 'IMAGE' && operation.version === 1
+          ? operation.code === 'resize'
+            ? resizeParameters
+            : operation.code === 'export'
+              ? exportParameters
+              : null
+          : null;
+      const result = imageSchema?.safeParse(node.parameters);
+      const invalid = result
+        ? (result.error?.issues.flatMap((issue) =>
+            issue.code === 'unrecognized_keys'
+              ? issue.keys.map((key) => ({
+                  code: 'PARAMETER_INVALID',
+                  message: issue.message,
+                  path: parameterPath + '.' + key,
+                }))
+              : [{ code: 'PARAMETER_INVALID', message: issue.message, path: [parameterPath, ...issue.path].join('.') }],
+          ) ?? [])
+        : validateParameters(node.parameters, operation.parameterContract, parameterPath);
+      for (const issue of invalid) parameterIssues.push({ ...issue, nodeClientId: node.clientId });
     }
   }
 

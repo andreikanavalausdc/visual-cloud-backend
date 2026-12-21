@@ -3,10 +3,9 @@ import { z } from 'zod';
 
 import type { RunsEnvironment } from '../../../configs/schema.config';
 import { RUNS_SETTINGS } from '../../../configs/schema.config';
-import { operation } from '../../../domain/run/contracts/operation.types';
 import type { SessionCredentials } from '../../../domain/run/contracts/params/run.params';
 import type { PublishedWorkflow } from '../../../domain/run/contracts/source-snapshots';
-import { workflowGraph } from '../../../domain/run/contracts/source-snapshots';
+import { publishedOperation, workflowGraph } from '../../../domain/run/contracts/source-snapshots';
 import { RunUnavailableError } from '../../../domain/run/exceptions/run.error';
 import { readJson } from '../helpers/read-run-dependency-json.helper';
 
@@ -15,9 +14,7 @@ const versionResponse = z.object({
   workflow_id: z.uuid(),
   version: z.int().positive(),
   graph: workflowGraph,
-  operations: z.array(
-    operation.pick({ code: true, version: true }).extend({ id: z.uuid(), input_kind: z.literal('CSV') }),
-  ),
+  operations: publishedOperation.array(),
 });
 const workflowResponse = z.object({ id: z.uuid(), name: z.string() });
 
@@ -49,7 +46,7 @@ export class WorkflowsClient {
         version: { id: version.id, version: version.version },
         graph: version.graph,
       },
-      operations: version.operations.map(({ id, code, version }) => ({ id, code, version })),
+      operations: version.operations,
     };
   }
 }

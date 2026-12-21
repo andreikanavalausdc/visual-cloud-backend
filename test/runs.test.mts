@@ -39,16 +39,20 @@ import passwordHashing from '../apps/users/src/modules/password-hashing/password
 import workflowsApp from '../apps/workflows/src/app.module.js';
 import workflowsDatabase from '../apps/workflows/src/configs/workflows-data-source.js';
 import databaseConfig from '../libs/shared/src/configs/database.config.js';
+import imageContract from '../libs/shared/src/contracts/image.contract.js';
 import research from '../tools/runs/csv-research.js';
-import researchProtocol from '../tools/runs/research/csv-protocol.js';
 import researchClient from '../tools/runs/research/research-client.js';
 import researchReport from '../tools/runs/research/research-report.js';
 import researchStore from '../tools/runs/research/research-store.js';
+import researchProtocol from '../tools/runs/research/study-protocol.js';
+import { verifyImageStudy } from './image-research.cases.mjs';
+import { verifyImageRun } from './image-run.cases.mjs';
+import { resizeCases } from './resize-cases.mjs';
 import { stepFunctionsStub } from './step-functions-stub.mjs';
 
 const { uploadSnapshot } = sourceSnapshots;
 const acceptedRun = z.object({ run_id: z.uuid(), workflow_version_id: z.uuid() });
-const runUpload = uploadSnapshot.omit({ availability: true, state: true }).and(
+const runUpload = uploadSnapshot.options[0].omit({ availability: true, state: true }).and(
   z.discriminatedUnion('state', [
     z.object({
       state: z.literal('COMPLETE'),
@@ -290,7 +294,7 @@ await test(
     const { id: ownerId, cookie } = owner;
     const { cookie: otherCookie } = await createAccount('other-owner');
 
-    const workflows = await provision(workflowsDatabase.workflowsDataSource);
+    const workflows = await provision(workflowsDatabase.workflowsDataSource, 2);
     const workflowsHttp = await workflowsApp.createWorkflowsApp({
       ...workflows.config,
       AUTH_ORIGIN,
@@ -301,7 +305,7 @@ await test(
     await workflowsHttp.listen(0, '127.0.0.1');
     const WORKFLOWS_ORIGIN = await workflowsHttp.getUrl();
 
-    const uploads = await provision(uploadsDatabase.uploadsDataSource);
+    const uploads = await provision(uploadsDatabase.uploadsDataSource, 2);
     const uploadsHttp = await uploadsApp.createUploadsApp({
       ...uploads.config,
       AUTH_ORIGIN,
@@ -375,7 +379,7 @@ await test(
     servers.push(forward);
     const LOCAL_EXECUTOR_ORIGIN = await listen(forward);
 
-    const runs = await provision(runsDatabase.runsDataSource, 7);
+    const runs = await provision(runsDatabase.runsDataSource, 8);
     const decisions = new selectionRepository.SelectionRepository();
     const initialProfile = await runs.source.transaction((manager) => decisions.findActiveProfile(manager));
     assert.ok(initialProfile);
@@ -537,6 +541,10 @@ await test(
     apps.delete(http.app);
     const rows: unknown = await runs.source.query('SELECT attempt_id, delivered_at FROM app.run_outbox');
     assert.deepEqual(rows, [{ attempt_id: lostAttemptId, delivered_at: null }]);
+    // The response was lost, but the file already exists even after the delivery window.
+    await runs.source.query("UPDATE app.task_attempts SET started_at = NOW() - INTERVAL '61 seconds' WHERE id = $1", [
+      lostAttemptId,
+    ]);
     http = await startRuns();
     const restartSnapshot = await json(await read('runs/' + first.run_id), 200, snapshot);
     const readinessMs = Math.round(performance.now() - restartStart);
@@ -583,7 +591,9 @@ await test(
           }),
           attempts: z.object({
             items: z.object({
-              properties: z.object({ output: z.object({ type: z.literal('object'), nullable: z.literal(true) }) }),
+              properties: z.object({
+                output: z.object({ oneOf: z.array(z.object({ type: z.literal('object') })).length(3) }),
+              }),
             }),
           }),
         }),
@@ -1028,6 +1038,52 @@ await test(
       assert.equal(await outputBytes(result), csv);
     });
 
+    await t.test('local delivery stops after its deadline but recovers from temporary 503', async () => {
+      for (const expired of [true, false]) {
+        const before = dispatched.length;
+        rejectDispatchWith = 503;
+        try {
+          const run = await json(
+            await submit({ ...original, request_key: randomUUID(), forecast_id: undefined }),
+            201,
+            acceptedRun,
+          );
+          for (let n = 0; n < 40; n++) {
+            const state = await json(await read('runs/' + run.run_id), 200, snapshot);
+            if (state.nodes[0]?.retry?.scheduled) break;
+            await wait(50);
+          }
+          assert.equal(dispatched.length, before + 1);
+          const id = dispatched[before];
+          if (expired) {
+            await runs.source.query(
+              "UPDATE app.task_attempts SET started_at = NOW() - INTERVAL '61 seconds' WHERE id = $1",
+              [id],
+            );
+          } else rejectDispatchWith = undefined;
+          await runs.source.query(
+            'UPDATE app.run_outbox SET available_at=NOW() WHERE attempt_id=$1 AND lease_token IS NULL',
+            [id],
+          );
+          const result = await completed(run.run_id, 45);
+          assert.equal(result.run.status, expired ? 'FAILED' : 'SUCCEEDED');
+          assert.ok(result.nodes.every((item) => item.retry === null));
+          if (expired) {
+            assert.equal(result.run.error_code, 'EXECUTOR_ENVIRONMENT_FAILED');
+            assert.equal(dispatched.length, before + 1);
+            assert.deepEqual(
+              await runs.source.query(
+                'SELECT attempt_id FROM app.run_outbox WHERE attempt_id=$1 AND delivered_at IS NULL',
+                [id],
+              ),
+              [],
+            );
+          } else assert.equal(dispatched[before + 1], id);
+        } finally {
+          rejectDispatchWith = undefined;
+        }
+      }
+    });
     await t.test('permanent executor responses settle the attempt and skip subsequent blocks', async () => {
       for (const [status, code, message] of [
         [400, 'EXECUTOR_JOB_REJECTED', 'Local executor rejected the job'],
@@ -1175,6 +1231,83 @@ await test(
       );
       const replayed = await runs.source.transaction((manager) => selection.selectRuntime(manager, command));
       assert.deepEqual(replayed, results[0]);
+    });
+
+    await t.test('checks JPEG limits before and after Resize, reuses the graph and rejects mismatched inputs', () =>
+      verifyImageRun(
+        { workflows: WORKFLOWS_ORIGIN + '/api/v1', uploads: UPLOADS_ORIGIN + '/api/v1', runs: http.origin + '/api/v1' },
+        { Cookie: cookie, Origin: APP_ORIGIN },
+        inputId,
+        otherCookie,
+      ),
+    );
+    await t.test('image forecasts flag unknown intermediate byte limits even when the source fits', async () => {
+      const profileId = randomUUID();
+      const definition = {
+        ...initialProfile.definition,
+        runtimes: initialProfile.definition.runtimes.map((runtime) => ({ ...runtime, maxInputBytes: 4096 })),
+      };
+      await runs.source.transaction(async (manager) => {
+        await manager.query('UPDATE app.selection_profiles SET is_active=false WHERE id=$1', [initialProfile.id]);
+        await manager.query('INSERT INTO app.selection_profiles(id,definition,is_active) VALUES($1,$2,true)', [
+          profileId,
+          definition,
+        ]);
+      });
+      try {
+        const service = new selectionService.SelectionService(runs.source, decisions);
+        const estimate = await service.forecast({
+          ownerId,
+          workflowVersionId: randomUUID(),
+          input: uploadSnapshot.parse({
+            id: randomUUID(),
+            original_name: 'flat.png',
+            size_bytes: 128,
+            media_kind: 'IMAGE',
+            image_format: 'PNG',
+            width: 16,
+            height: 16,
+            decoded_pixels: 256,
+            state: 'COMPLETE',
+            created_at: new Date().toISOString(),
+            expires_at: null,
+            availability: { can_download: true, reason: null },
+            validation: { state: 'PASSED', safe_message: null },
+          }),
+          steps: [
+            {
+              nodeId: randomUUID(),
+              operation: {
+                code: 'resize',
+                version: 1,
+                input_kind: 'IMAGE',
+                output_kind: 'IMAGE',
+                parameters: { max_width: 8, max_height: 8 },
+              },
+            },
+            {
+              nodeId: randomUUID(),
+              operation: {
+                code: 'export',
+                version: 1,
+                input_kind: 'IMAGE',
+                output_kind: 'IMAGE',
+                parameters: { format: 'JPEG', quality: 85 },
+              },
+            },
+          ],
+        });
+        for (const row of estimate.alternatives) {
+          assert.equal(row.launchAllowed, true);
+          assert.equal(row.evidenceLevel, 'LIMITED');
+          assert.match(row.uncertaintyNote ?? '', /assumes an input size within runtime limits/);
+        }
+      } finally {
+        await runs.source.transaction(async (manager) => {
+          await manager.query('UPDATE app.selection_profiles SET is_active=false WHERE id=$1', [profileId]);
+          await manager.query('UPDATE app.selection_profiles SET is_active=true WHERE id=$1', [initialProfile.id]);
+        });
+      }
     });
 
     await t.test('comparable observations rank priorities and runtime limits exclude configurations', async () => {
@@ -1719,6 +1852,16 @@ await test(
                 RESEARCH_EMAIL: owner.email,
                 RESEARCH_PASSWORD: password,
               });
+              stub.loseCallback();
+              await researchTest.test('image plan, calibrated routes and a held-out large image', () =>
+                verifyImageStudy(
+                  storageDir,
+                  manager,
+                  client,
+                  { stateMachineArn: arn, databaseName: runs.config.DB_DATABASE },
+                  deployment,
+                ),
+              );
               await research.prepare(
                 directory,
                 manager,
@@ -2080,9 +2223,9 @@ await test(
       const migrations = beforeRepair.options.migrations;
       assert.ok(Array.isArray(migrations));
       beforeRepair.setOptions({
-        migrations: migrations.filter(
-          (migration) => migration !== measurementRepair.PublishBackfilledRunMeasurements1796515200009,
-        ),
+        migrations: migrations
+          .slice(0, -1)
+          .filter((migration) => migration !== measurementRepair.PublishBackfilledRunMeasurements1796515200009),
       });
       await beforeRepair.initialize();
       sources.push(beforeRepair);
@@ -2101,7 +2244,7 @@ await test(
       ]);
       const upgraded = await runsDatabase.runsDataSource(config).initialize();
       sources.push(upgraded);
-      assert.equal((await upgraded.runMigrations()).length, 1);
+      assert.equal((await upgraded.runMigrations()).length, 2);
       assert.equal((await upgraded.runMigrations()).length, 0);
       const upgradedRepository = new runsRepository.RunsRepository(
         upgraded,
@@ -2153,3 +2296,12 @@ await test(
     });
   },
 );
+
+await test('resize dimensions round exact halves up and never enlarge', () => {
+  for (const [width, height, max_width, max_height, w, h] of resizeCases) {
+    assert.deepEqual(imageContract.resizedDimensions({ width, height }, { max_width, max_height }), {
+      width: w,
+      height: h,
+    });
+  }
+});

@@ -9,11 +9,12 @@ import { SelectionService } from '../../selection/services/selection.service';
 import type { AttemptJobSource, ClaimAwsAttemptInput } from '../contracts/attempt-dispatch.types';
 import type { CreateRunInput, CreateRunSnapshot } from '../contracts/inputs/create-run.input';
 import type { RecordAttemptObservationInput } from '../contracts/inputs/run-measurement.input';
+import { operation as operationSchema } from '../contracts/operation.types';
 import type { RunEventsParams, RunParams, RunRequestParams, SessionCredentials } from '../contracts/params/run.params';
 import type { RunNode, RunNodeParams } from '../contracts/run-node.types';
 import type { AcceptedRun, RunSnapshot } from '../contracts/run-snapshot.schema';
 import type { PublishedWorkflow } from '../contracts/source-snapshots';
-import { RunRequestKeyConflictError, RunUnavailableError } from '../exceptions/run.error';
+import { InputKindMismatchError, RunRequestKeyConflictError, RunUnavailableError } from '../exceptions/run.error';
 import { RunsRepository } from '../repositories/runs.repository';
 import { RunExecutionService } from './run-execution.service';
 
@@ -27,7 +28,7 @@ function matchRequest(run: AcceptedRun, input: CreateRunInput): void {
   }
 }
 
-function executionOrder(workflow: PublishedWorkflow): CreateRunSnapshot['steps'] {
+function executionOrder(workflow: PublishedWorkflow, inputKind: 'IMAGE' | 'CSV'): CreateRunSnapshot['steps'] {
   const { nodes, edges } = workflow.snapshot.graph;
   const byId = new Map(nodes.map((node) => [node.id, node]));
   const operations = new Map(workflow.operations.map((item) => [item.id, item]));
@@ -43,9 +44,10 @@ function executionOrder(workflow: PublishedWorkflow): CreateRunSnapshot['steps']
     if (!node || !operation) {
       throw new RunUnavailableError();
     }
+    if (!steps.length && operation.input_kind !== inputKind) throw new InputKindMismatchError();
     steps.push({
       nodeId,
-      operation: { code: operation.code, version: operation.version, parameters: node.parameters },
+      operation: operationSchema.parse({ ...operation, parameters: node.parameters }),
     });
     nodeId = following.get(nodeId);
   }
@@ -94,7 +96,7 @@ export class RunsService {
       ownerId: params.ownerId,
       workflowVersionId: params.workflowVersionId,
       input: upload,
-      steps: executionOrder(workflow),
+      steps: executionOrder(workflow, upload.media_kind),
     });
   }
 
@@ -111,7 +113,7 @@ export class RunsService {
     ]);
     const result = await this.execution.start(
       input,
-      { workflow: workflow.snapshot, input: upload, steps: executionOrder(workflow) },
+      { workflow: workflow.snapshot, input: upload, steps: executionOrder(workflow, upload.media_kind) },
       this.settings.AWS_STATE_MACHINE_ARN,
     );
     matchRequest(result.run, input);

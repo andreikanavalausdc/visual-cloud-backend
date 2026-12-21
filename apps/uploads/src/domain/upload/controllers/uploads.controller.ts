@@ -17,11 +17,12 @@ import type { Response } from 'express';
 import { WebController } from '../../../../../../libs/shared/src/decorators/web-controller.decorator';
 import { createUploadDTO, parseUploadDTO, uploadFileDTO, uploadIdDTO } from '../contracts/dto/upload.dto';
 import type { UploadRTO } from '../contracts/rto/upload.rto';
-import { ApiCreateUpload, ApiDownloadUpload } from '../decorators/upload-swagger.decorator';
+import { ApiCreateUpload, ApiDownloadUpload, ApiGetUpload } from '../decorators/upload-swagger.decorator';
 import type { UploadRequest } from '../guards/upload-access.guard';
 import { UploadSessionGuard } from '../guards/upload-access.guard';
 import { mapUploadToRTO } from '../helpers/map-upload-to-upload-rto.helper';
 import { toUploadHttpError } from '../helpers/to-upload-http-error.helper';
+import { uploadMimeType } from '../helpers/validate-image.helper';
 import { UploadFileInterceptor } from '../interceptors/upload-file.interceptor';
 import { UploadsService } from '../services/uploads.service';
 
@@ -57,6 +58,7 @@ export class UploadsController {
 
   @Get('by-request/:key')
   @Header('Cache-Control', 'no-store')
+  @ApiGetUpload()
   async getByRequest(@Req() request: UploadRequest, @Param('key') key: string): Promise<UploadRTO> {
     const uploadRequestKey = parseUploadDTO(uploadIdDTO, key);
     const upload = await this.uploads
@@ -67,6 +69,7 @@ export class UploadsController {
 
   @Get(':id')
   @Header('Cache-Control', 'no-store')
+  @ApiGetUpload()
   async getById(@Req() request: UploadRequest, @Param('id') rawId: string): Promise<UploadRTO> {
     const id = parseUploadDTO(uploadIdDTO, rawId);
     const upload = await this.uploads.getById({ ownerId: request.uploadOwnerId, id }).catch(toUploadHttpError);
@@ -86,7 +89,7 @@ export class UploadsController {
     const { upload, content } = await this.uploads
       .readFile({ ownerId: request.uploadOwnerId, id })
       .catch(toUploadHttpError);
-    response.attachment(upload.originalName).set('Content-Type', 'text/csv; charset=utf-8');
+    response.attachment(upload.originalName).set('Content-Type', uploadMimeType(upload.imageFormat));
     return new StreamableFile(content);
   }
 }

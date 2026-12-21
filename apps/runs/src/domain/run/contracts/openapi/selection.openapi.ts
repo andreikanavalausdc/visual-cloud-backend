@@ -1,5 +1,7 @@
 import type { SchemaObject } from '@nestjs/swagger';
 
+import { nullSchema as nullOnly, objectSchema } from '../../../../../../../libs/bootstrap/src/openapi-schema';
+import { uploadOpenApiSchema } from '../../../../../../../libs/bootstrap/src/upload.openapi';
 import {
   evidence,
   exclusionReason,
@@ -7,9 +9,9 @@ import {
   predictedCostPattern,
   runtimeEnvironment,
 } from '../../../selection/contracts/selection.types';
-import { operation } from '../operation.types';
+import { operationReference } from '../operation.types';
 import type { ForecastSetRTO } from '../rto/forecast.rto';
-import type { AttemptMeasurementsRTO } from '../rto/run-measurements.rto';
+import type { AttemptMeasurementsRTO, RunMeasurementsRTO } from '../rto/run-measurements.rto';
 import type { RunNodeRTO } from '../rto/run-node.rto';
 import { runNode } from '../run-node.types';
 import { nodeStatus, runPriority } from '../run-status.types';
@@ -23,12 +25,6 @@ const currency: SchemaObject = { type: 'string', pattern: '^[A-Z]{3}$' };
 const nullableText: SchemaObject = { type: 'string', nullable: true };
 const nullableCost: SchemaObject = { type: 'string', pattern: predictedCostPattern.source, nullable: true };
 const evidenceLevel: SchemaObject = { type: 'string', enum: evidence.options };
-const nullOnly: SchemaObject = { type: 'object', nullable: true, enum: [null] };
-
-function objectSchema(properties: Record<string, SchemaObject>): SchemaObject {
-  return { type: 'object', additionalProperties: false, required: Object.keys(properties), properties };
-}
-
 const alternative = objectSchema({
   priority: { type: 'string', enum: runPriority.options },
   predicted_ms: { ...nonnegativeInt, nullable: true },
@@ -113,24 +109,17 @@ const decision = objectSchema({
   candidates: { type: 'array', items: candidate },
 } satisfies Record<keyof RunNodeRTO['decisions'][number], SchemaObject>);
 
-const upload = objectSchema({
-  id: uuid,
-  original_name: { type: 'string' },
-  media_kind: { type: 'string', enum: ['CSV'] },
-  size_bytes: positiveInt,
-  decoded_pixels: nullOnly,
-  state: { type: 'string', enum: ['COMPLETE', 'EXPIRED'] },
-  created_at: timestamp,
-  expires_at: { ...timestamp, nullable: true },
-  availability: objectSchema({
-    can_download: { type: 'boolean' },
-    reason: { type: 'string', nullable: true, enum: ['UPLOAD_EXPIRED', null] },
-  }),
-  validation: objectSchema({
-    state: { type: 'string', enum: ['PASSED'] },
-    safe_message: nullOnly,
-  }),
-} satisfies Record<keyof RunNodeRTO['attempts'][number]['input'], SchemaObject>);
+const upload = uploadOpenApiSchema(true);
+export const runMeasurementsOpenApiSchema = objectSchema({
+  end_to_end_ms: { ...nonnegativeInt, nullable: true },
+  modeled_cost: nullableCost,
+  cost_model: { ...costModel, nullable: true },
+  allocated_idle_cost: nullableCost,
+  observation_window_start: { ...timestamp, nullable: true },
+  observation_window_end: { ...timestamp, nullable: true },
+  unavailable_reason: nullableText,
+  recorded_at: timestamp,
+} satisfies Record<keyof RunMeasurementsRTO, SchemaObject>);
 
 const attempt = objectSchema({
   id: uuid,
@@ -143,7 +132,7 @@ const attempt = objectSchema({
   error_code: nullableText,
   safe_error_message: nullableText,
   input: upload,
-  output: { ...upload, nullable: true },
+  output: { oneOf: [...upload.oneOf, nullOnly] },
   measurements: { ...attemptMeasurements, nullable: true },
 } satisfies Record<keyof RunNodeRTO['attempts'][number], SchemaObject>);
 
@@ -152,8 +141,10 @@ export const runNodeOpenApiSchema = objectSchema({
   execution_id: uuid,
   node_id: uuid,
   operation: objectSchema({
-    code: { type: 'string', enum: operation.shape.code.options },
-    version: { type: 'integer', enum: [operation.shape.version.value] },
+    input_kind: { type: 'string', enum: ['CSV', 'IMAGE'] },
+    output_kind: { type: 'string', enum: ['CSV', 'IMAGE'] },
+    code: { type: 'string', enum: operationReference.shape.code.options },
+    version: { type: 'integer', enum: [operationReference.shape.version.value] },
     parameters: { type: 'object', additionalProperties: true },
   }),
   status: { type: 'string', enum: nodeStatus.options },
