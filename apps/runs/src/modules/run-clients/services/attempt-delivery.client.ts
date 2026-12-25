@@ -7,6 +7,7 @@ import type { ClaimedAttempt, CompletedAttempt } from '../../../domain/run/contr
 import { attemptErrorCode } from '../../../domain/run/contracts/attempt.types';
 import type { DispatchableAttempt } from '../../../domain/run/contracts/attempt-dispatch.types';
 import { mapAttemptJobSourceToDispatch } from '../../../domain/run/helpers/map-attempt-job-source-to-dispatch.helper';
+import { matchesImageOutput } from '../../../domain/selection/helpers/image-workload.helper';
 import { StepFunctionsService } from './step-functions.service';
 import { UploadsClient } from './uploads.client';
 
@@ -17,12 +18,19 @@ const attemptResult = z.discriminatedUnion('outcome', [
 ]);
 
 const safeErrors: Record<z.infer<typeof attemptErrorCode>, string> = {
+  INPUT_IMAGE_INVALID: 'Invalid or unsupported image',
   INPUT_CSV_INVALID: 'Input CSV is invalid',
   INPUT_COLUMN_MISSING: 'Required column is missing',
   INPUT_NUMBER_INVALID: 'Filter column must contain a finite decimal number',
   INPUT_COLUMN_CONFLICT: 'Target column already exists',
   INPUT_UNAVAILABLE: 'Attempt input is unavailable',
-  OUTPUT_INVALID: 'Output CSV could not be accepted',
+  OUTPUT_INVALID: 'Output file could not be accepted',
+};
+
+const localTimeout: CompletedAttempt = {
+  outcome: 'FAILED',
+  code: 'EXECUTOR_ENVIRONMENT_FAILED',
+  message: 'Local executor delivery timed out before an output could be verified',
 };
 
 const awsEnvironmentFailure: CompletedAttempt = {
@@ -54,23 +62,48 @@ export class AttemptDeliveryClient {
   ) {}
 
   async executeAttempt(attempt: DispatchableAttempt): Promise<CompletedAttempt | null> {
+    const result = await this.deliver(attempt);
+    if (result?.outcome === 'SUCCEEDED') {
+      const { operation, imageInput } = attempt;
+      const { output } = result;
+      if (
+        operation.input_kind === 'IMAGE'
+          ? imageInput?.media_kind !== 'IMAGE' ||
+            imageInput.id !== attempt.inputUploadId ||
+            output.media_kind !== 'IMAGE' ||
+            !matchesImageOutput(imageInput, operation, output)
+          : output.media_kind !== 'CSV'
+      ) {
+        return { outcome: 'FAILED', code: 'OUTPUT_INVALID', message: safeErrors.OUTPUT_INVALID };
+      }
+    }
+    return result;
+  }
+
+  private async deliver(attempt: DispatchableAttempt): Promise<CompletedAttempt | null> {
     if (attempt.stateMachineArn) {
       return this.executeAwsAttempt(attempt, attempt.stateMachineArn);
     }
     if (attempt.wasClaimed) {
-      const registered = await this.uploads.readAttemptOutput(attempt);
+      // Recover a lost response even on the last delivery. Never redispatch after the deadline.
+      const registered = await this.uploads.readAttemptOutput(attempt).catch((error: unknown) => {
+        if (Date.now() < attempt.deliveryDeadline.getTime()) throw error;
+        return null;
+      });
       if (registered) {
         return { outcome: 'SUCCEEDED', output: registered };
       }
     }
-    return this.executeLocalAttempt(attempt);
+    const remaining = attempt.deliveryDeadline.getTime() - Date.now();
+    if (remaining <= 0) return localTimeout;
+    return this.executeLocalAttempt(attempt, Math.min(12_000, remaining));
   }
 
   private async executeAwsAttempt(
     attempt: DispatchableAttempt,
     stateMachineArn: string,
   ): Promise<CompletedAttempt | null> {
-    const deadline = attempt.awsDeadline.getTime();
+    const deadline = attempt.deliveryDeadline.getTime();
     const beforeDeadline = (): boolean => Date.now() < deadline;
     // A failed recovery probe must not block Step Functions polling or deadline handling.
     const registered = attempt.wasClaimed ? await this.uploads.readAttemptOutput(attempt).catch(() => null) : null;
@@ -124,7 +157,7 @@ export class AttemptDeliveryClient {
     return awsEnvironmentFailure;
   }
 
-  private async executeLocalAttempt(attempt: ClaimedAttempt): Promise<CompletedAttempt> {
+  private async executeLocalAttempt(attempt: ClaimedAttempt, timeoutMs: number): Promise<CompletedAttempt> {
     const response = await fetch(this.settings.LOCAL_EXECUTOR_ORIGIN + '/internal/v1/attempts', {
       method: 'POST',
       redirect: 'error',
@@ -132,7 +165,7 @@ export class AttemptDeliveryClient {
         Authorization: 'Bearer ' + this.settings.LOCAL_EXECUTOR_TOKEN,
         'Content-Type': 'application/json',
       },
-      signal: AbortSignal.timeout(12_000),
+      signal: AbortSignal.timeout(timeoutMs),
       body: JSON.stringify(mapAttemptJobSourceToDispatch(attempt)),
     });
     if (!response.ok) {

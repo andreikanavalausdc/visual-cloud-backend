@@ -9,6 +9,7 @@ import { AddAwsAttemptDelivery1796515200006 } from '../database/migrations/17965
 import { AddRunSnapshotEvents1796515200007 } from '../database/migrations/1796515200007-add-run-snapshot-events';
 import { AddRunMeasurements1796515200008 } from '../database/migrations/1796515200008-add-run-measurements';
 import { PublishBackfilledRunMeasurements1796515200009 } from '../database/migrations/1796515200009-publish-backfilled-run-measurements';
+import { AddImageExecution1796515200012 } from '../database/migrations/1796515200012-add-image-execution';
 
 export function runsDataSource(settings: DatabaseEnvironment): DataSource {
   return new DataSource({
@@ -22,6 +23,7 @@ export function runsDataSource(settings: DatabaseEnvironment): DataSource {
       AddRunSnapshotEvents1796515200007,
       AddRunMeasurements1796515200008,
       PublishBackfilledRunMeasurements1796515200009,
+      AddImageExecution1796515200012,
     ],
     migrationsTableName: 'runs_migrations',
     synchronize: false,

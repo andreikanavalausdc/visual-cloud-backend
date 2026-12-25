@@ -8,82 +8,19 @@ import type { CreateRunInput } from '../../run/contracts/inputs/create-run.input
 import { runPriority } from '../../run/contracts/run-status.types';
 import type {
   DecisionCandidate,
-  ForecastAlternative,
   ForecastParams,
   ForecastSet,
-  RunPriority,
   RuntimeDecision,
   SelectionProfile,
   SelectRuntimeInput,
 } from '../contracts/selection.types';
 import { SelectionError } from '../exceptions/selection.error';
+import { forecastWorkflow } from '../helpers/forecast-workflow.helper';
 import { formatCost } from '../helpers/format-cost.helper';
 import { SelectionRepository } from '../repositories/selection.repository';
-import { predictRuntime, predictRuntimeAtAlternativeSize } from './runtime-predictor';
+import { predictRuntime } from './runtime-predictor';
 
 const forecastTtlMs = 10 * 60 * 1000;
-
-function forecastPriority(
-  definition: SelectionProfile['definition'],
-  params: ForecastParams,
-  priority: RunPriority,
-): ForecastAlternative {
-  let predictedMs = definition.policy.workflowOverheadMs;
-  let costNano = BigInt(definition.costModel.runOverheadNano);
-  let limited = false;
-  let inputSizeKnown = true;
-  let downstreamSizeEstimated = false;
-  let conditionalSizeEstimate = false;
-  for (const step of params.steps) {
-    const predictionParams = {
-      definition,
-      operation: step.operation,
-      inputBytes: params.input.size_bytes,
-      priority,
-    };
-    downstreamSizeEstimated ||= !inputSizeKnown;
-    let prediction = predictRuntime(predictionParams);
-    if (!inputSizeKnown && !prediction.selected) {
-      const alternative = predictRuntimeAtAlternativeSize(predictionParams);
-      if (alternative) {
-        prediction = alternative;
-        conditionalSizeEstimate = true;
-      }
-    }
-    if (!prediction.selected) {
-      return {
-        priority,
-        predictedMs: null,
-        predictedCost: null,
-        evidenceLevel: 'UNAVAILABLE',
-        uncertaintyNote: prediction.explanation,
-        launchAllowed: false,
-        blockingReason: prediction.failureCode,
-      };
-    }
-    predictedMs += prediction.selected.predictedMs;
-    costNano += prediction.selected.costNano;
-    limited ||= prediction.isFallback;
-    // Validate v1 returns the original bytes. Other operations can change the size.
-    inputSizeKnown &&= step.operation.code === 'validate';
-  }
-  const notes = [
-    limited ? 'Insufficient comparable observations. The estimate uses the configured fallback.' : null,
-    downstreamSizeEstimated
-      ? 'Output sizes are estimated for later blocks. Eligibility is checked against the actual input before dispatch.'
-      : null,
-    conditionalSizeEstimate ? 'A later block estimate assumes an input size within runtime limits.' : null,
-  ].filter((note) => note !== null);
-  return {
-    priority,
-    predictedMs,
-    predictedCost: formatCost(costNano),
-    evidenceLevel: limited || downstreamSizeEstimated ? 'LIMITED' : 'MEASURED',
-    uncertaintyNote: notes.join(' ') || null,
-    launchAllowed: true,
-    blockingReason: null,
-  };
-}
 
 @Injectable()
 export class SelectionService {
@@ -111,8 +48,16 @@ export class SelectionService {
         expiresAt: new Date(now.getTime() + forecastTtlMs).toISOString(),
         currency: costModel.currency,
         rateDate: costModel.rateDate,
-        accountingScope: costModel.accountingScope,
-        alternatives: runPriority.options.map((priority) => forecastPriority(profile.definition, params, priority)),
+        accountingScope: policy.workerCapacity
+          ? 'Modeled compute, dispatch and run overhead, including allocated paid Worker capacity. ' +
+            (policy.workerCapacity.expectedRunsPerWindow === undefined
+              ? ''
+              : 'The paid window is allocated once across expected runs. ') +
+            'Storage, transfer, monitoring and hosting are outside this forecast.'
+          : costModel.accountingScope,
+        alternatives: runPriority.options.map(
+          (priority) => forecastWorkflow(profile.definition, params, priority).forecast,
+        ),
       };
       await this.repository.saveForecast(manager, { forecast, ownerId: params.ownerId, profileId: profile.id });
       return forecast;
@@ -158,6 +103,7 @@ export class SelectionService {
     const prediction = predictRuntime({
       definition,
       operation: input.operation,
+      image: input.input.media_kind === 'IMAGE' ? input.input : undefined,
       inputBytes: input.input.size_bytes,
       priority: input.priority,
     });

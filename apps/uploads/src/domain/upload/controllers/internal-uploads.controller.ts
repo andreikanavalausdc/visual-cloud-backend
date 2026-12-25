@@ -24,6 +24,7 @@ import type { UploadRTO } from '../contracts/rto/upload.rto';
 import { InternalUploadsGuard } from '../guards/upload-access.guard';
 import { mapUploadToRTO } from '../helpers/map-upload-to-upload-rto.helper';
 import { toUploadHttpError } from '../helpers/to-upload-http-error.helper';
+import { uploadMimeType } from '../helpers/validate-image.helper';
 import { UploadFileInterceptor } from '../interceptors/upload-file.interceptor';
 import { UploadsService } from '../services/uploads.service';
 
@@ -49,7 +50,7 @@ export class InternalUploadsController {
         kind: 'output',
         ownerId: dto.owner_id,
         attemptId,
-        delimiter: dto.delimiter,
+        format: 'image_format' in dto ? dto.image_format : dto.delimiter,
         originalName: file.originalname,
         content: file.buffer,
       })
@@ -81,7 +82,7 @@ export class InternalUploadsController {
   async read(@Param('id') rawId: string, @Query() query: unknown): Promise<StreamableFile> {
     const id = parseUploadDTO(uploadIdDTO, rawId);
     const dto = parseUploadDTO(uploadOwnerDTO, query);
-    const content = await this.uploads.read({ ownerId: dto.owner_id, id }).catch(toUploadHttpError);
-    return new StreamableFile(content, { type: 'text/csv; charset=utf-8', disposition: 'attachment' });
+    const { upload, content } = await this.uploads.readFile({ ownerId: dto.owner_id, id }).catch(toUploadHttpError);
+    return new StreamableFile(content, { type: uploadMimeType(upload.imageFormat), disposition: 'attachment' });
   }
 }

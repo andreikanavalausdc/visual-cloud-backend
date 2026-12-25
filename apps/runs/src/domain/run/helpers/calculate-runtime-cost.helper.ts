@@ -3,7 +3,7 @@ import { WorkerObservationWindowError } from '../exceptions/run.error';
 
 type Runtime = SelectionProfile['definition']['runtimes'][number];
 
-export function computeCostNano(runtime: Runtime, durationMs: number): bigint {
+export function computeCostNano(runtime: Runtime, durationMs: number | bigint): bigint {
   const charge =
     BigInt(durationMs) *
     (BigInt(runtime.cpuUnits ?? 0) * BigInt(runtime.cpuSecondNano) +

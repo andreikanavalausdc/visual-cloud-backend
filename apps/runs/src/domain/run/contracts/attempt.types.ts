@@ -9,7 +9,7 @@ export const claimedAttempt = z.object({
   runId: z.uuid(),
   ownerId: z.uuid(),
   inputUploadId: z.uuid(),
-  inputDelimiter: csvDelimiter,
+  inputDelimiter: csvDelimiter.nullable(),
   operation,
   position: z.int().nonnegative(),
   wasClaimed: z.boolean(),
@@ -18,6 +18,7 @@ export type ClaimedAttempt = z.infer<typeof claimedAttempt> & { leaseToken: stri
 
 export const attemptErrorCode = z.enum([
   'INPUT_CSV_INVALID',
+  'INPUT_IMAGE_INVALID',
   'INPUT_COLUMN_MISSING',
   'INPUT_NUMBER_INVALID',
   'INPUT_COLUMN_CONFLICT',

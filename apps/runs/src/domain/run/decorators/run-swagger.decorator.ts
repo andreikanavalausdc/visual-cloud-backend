@@ -9,6 +9,7 @@ import {
 } from '@nestjs/swagger';
 
 import { ApiHttpError } from '../../../../../../libs/bootstrap/src/swagger';
+import { acceptedRunSchema, runSnapshotSchema } from '../contracts/openapi/run.openapi';
 import { forecastSetOpenApiSchema, runNodeOpenApiSchema } from '../contracts/openapi/selection.openapi';
 import { runPriority } from '../contracts/run-status.types';
 
@@ -21,7 +22,7 @@ export function ApiRunForecast(): MethodDecorator {
         properties: { input_upload_id: { type: 'string', format: 'uuid' } },
       },
     }),
-    ApiHttpError('FORECAST_UNAVAILABLE'),
+    ApiHttpError('INPUT_KIND_MISMATCH', 'FORECAST_UNAVAILABLE'),
     ApiHttpError('RESOURCE_UNAVAILABLE'),
     ApiHttpError('ORIGIN_FORBIDDEN'),
     ApiHttpError('AUTH_REQUIRED'),
@@ -55,14 +56,26 @@ export function ApiCreateRun(): MethodDecorator {
     ApiHttpError('SERVICE_UNAVAILABLE'),
     ApiHttpError('INTERNAL_ERROR'),
     ApiHttpError('REQUEST_TOO_LARGE'),
-    ApiHttpError('FORECAST_UNAVAILABLE', 'NO_ELIGIBLE_RUNTIME'),
+    ApiHttpError('INPUT_KIND_MISMATCH', 'FORECAST_UNAVAILABLE', 'NO_ELIGIBLE_RUNTIME'),
     ApiHttpError('REQUEST_KEY_CONFLICT', 'FORECAST_STALE'),
     ApiHttpError('RESOURCE_UNAVAILABLE'),
     ApiHttpError('ORIGIN_FORBIDDEN'),
     ApiHttpError('AUTH_REQUIRED'),
     ApiBadRequestResponse({ description: 'Invalid run request' }),
-    ApiOkResponse({ description: 'Existing run for the same request' }),
-    ApiCreatedResponse({ description: 'Run accepted' }),
+    ApiOkResponse({ description: 'Existing run for the same request', schema: acceptedRunSchema }),
+    ApiCreatedResponse({ description: 'Run accepted', schema: acceptedRunSchema }),
+  );
+}
+
+export function ApiGetRun(byRequest = false): MethodDecorator {
+  return applyDecorators(
+    ApiHttpError('RESOURCE_UNAVAILABLE'),
+    ApiHttpError('AUTH_REQUIRED'),
+    ApiHttpError('INVALID_REQUEST'),
+    ApiOkResponse({
+      description: byRequest ? 'Accepted run for the request key' : 'Current run snapshot',
+      schema: byRequest ? acceptedRunSchema : runSnapshotSchema,
+    }),
   );
 }
 
@@ -74,7 +87,8 @@ export function ApiRunEvents(): MethodDecorator {
     ApiQuery({ name: 'after_revision', required: false, type: Number, description: 'Initial snapshot revision' }),
     ApiHeader({ name: 'Last-Event-ID', required: false, description: 'Resume revision supplied by EventSource' }),
     ApiOkResponse({
-      description: 'Run snapshots and resynchronization over Server-Sent Events',
+      description:
+        'Each event data field contains the JSON snapshot documented by GET /runs/{id}. Resync uses the same snapshot shape.',
       content: { 'text/event-stream': { schema: { type: 'string' } } },
     }),
   );

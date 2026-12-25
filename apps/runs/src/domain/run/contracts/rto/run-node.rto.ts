@@ -1,7 +1,7 @@
-import type { RunUploadRTO } from '../../helpers/map-upload-snapshot-to-upload-rto.helper';
 import type { Operation } from '../operation.types';
 import type { RunNode } from '../run-node.types';
 import type { AttemptMeasurementsRTO, CostModelRTO } from './run-measurements.rto';
+import type { RunUploadRTO } from './run-upload.rto';
 
 export interface RunNodeRTO {
   run_id: string;
@@ -41,6 +41,20 @@ export interface RunNodeRTO {
       uncertainty_note: string | null;
       observation_id: string | null;
       sample_count: number;
+      worker_capacity?: {
+        window_ms: number;
+        provisioned_worker_ms: number;
+        load: {
+          source_id: string;
+          provisioned_worker_ms: number;
+          busy_worker_ms: number;
+        } | null;
+        utilization: number | null;
+        idle_fraction: number | null;
+        processing_ms: number;
+        allocated_worker_ms: string;
+        idle_cost: string;
+      };
     }[];
   }[];
   attempts: {

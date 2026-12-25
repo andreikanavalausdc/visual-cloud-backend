@@ -58,12 +58,21 @@ interface TestSettings {
 
 export async function registerWorkflowCases(t: TestContext, settings: TestSettings): Promise<void> {
   const { config, cookie, otherCookie } = settings;
+  const previous = workflowsDatabase.workflowsDataSource(config);
+  const migrations = previous.options.migrations;
+  assert.ok(Array.isArray(migrations));
+  await previous.setOptions({ migrations: migrations.slice(0, 1) }).initialize();
+  try {
+    assert.equal((await previous.runMigrations()).length, 1);
+    await previous.undoLastMigration();
+    assert.equal((await previous.runMigrations()).length, 1);
+  } finally {
+    await previous.destroy();
+  }
   const database = await workflowsDatabase.workflowsDataSource(config).initialize();
   t.after(() => database.destroy());
   assert.equal((await database.runMigrations()).length, 1);
   assert.equal((await database.runMigrations()).length, 0);
-  await database.undoLastMigration();
-  assert.equal((await database.runMigrations()).length, 1);
   let app = await workflowsAppModule.createWorkflowsApp(config);
   t.after(() => app.close());
   await app.listen(0, '127.0.0.1');

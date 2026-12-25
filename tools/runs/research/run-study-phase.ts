@@ -1,3 +1,5 @@
+import { mkdir } from 'node:fs/promises';
+import { join } from 'node:path';
 import { setTimeout } from 'node:timers/promises';
 
 import type { EntityManager } from 'typeorm';
@@ -5,8 +7,7 @@ import { z } from 'zod';
 
 import type { SelectionProfile } from '../../../apps/runs/src/domain/selection/contracts/selection.types';
 import { collectTrial, errorMessage, isTerminal } from './collect-trial';
-import type { Cohort, Condition, Fixture, Plan, Split } from './csv-protocol';
-import { modeDefinition } from './csv-protocol';
+import { forecastArchiveRecord } from './forecast-archive';
 import type { ResearchClient } from './research-client';
 import { ResearchHttpError } from './research-client';
 import type { Trial } from './research-store';
@@ -21,6 +22,8 @@ import {
   writeDocument,
   writeTrial,
 } from './research-store';
+import type { Cohort, Condition, Fixture, Plan, Split } from './study-protocol';
+import { modeDefinition } from './study-protocol';
 
 export const phase = z.object({
   startedAt: z.iso.datetime(),
@@ -163,6 +166,20 @@ async function runCohort(params: ResearchRunParams, cohort: Cohort, saved: Map<s
   );
   if (!alternative) {
     throw new Error('Runs forecast did not include the planned priority');
+  }
+  if ('image' in fixture) {
+    const output = join(directory, 'forecasts');
+    await mkdir(output, { recursive: true });
+    await writeDocument(
+      output,
+      forecast.id + '.json',
+      forecastArchiveRecord.parse({
+        forecast,
+        priority: alternative.priority,
+        conditionId,
+        requestKeys: pending.map((trial) => trial.requestKey),
+      }),
+    );
   }
   const startedAt = new Date().toISOString();
   for (const trial of pending) {

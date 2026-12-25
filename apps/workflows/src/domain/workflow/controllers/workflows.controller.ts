@@ -1,5 +1,5 @@
 import { Body, Get, Header, Inject, Param, Post, Query, Req } from '@nestjs/common';
-import { ApiCookieAuth, ApiTags } from '@nestjs/swagger';
+import { ApiCookieAuth, ApiOkResponse, ApiQuery, ApiTags } from '@nestjs/swagger';
 import { parse } from 'cookie';
 import type { Request } from 'express';
 
@@ -11,6 +11,7 @@ import type { WorkflowsEnvironment } from '../../../configs/schema.config';
 import { WORKFLOWS_SETTINGS } from '../../../configs/schema.config';
 import { createWorkflowDTO, resourceId, saveWorkflowVersionDTO } from '../contracts/dto/workflow.dto';
 import type { SaveWorkflowInput } from '../contracts/inputs/save-workflow.input';
+import { operationsOpenApiSchema } from '../contracts/openapi/operations.openapi';
 import type { OwnerResourceParams } from '../contracts/params/workflow.params';
 import type {
   OperationRTO,
@@ -40,10 +41,16 @@ export class WorkflowsController {
   ) {}
 
   @Get('operations')
+  @ApiQuery({ name: 'input_kind', required: false, enum: ['CSV', 'IMAGE'] })
   @Header('Cache-Control', 'no-store')
-  async listOperations(@Req() request: Request): Promise<{ items: OperationRTO[]; next_cursor: null }> {
+  @ApiOkResponse({ schema: operationsOpenApiSchema, description: 'Versioned operations for the selected input type' })
+  async listOperations(
+    @Req() request: Request,
+    @Query('input_kind') kind: unknown = 'CSV',
+  ): Promise<{ items: OperationRTO[]; next_cursor: null }> {
     await this.ownerId(request);
-    return { items: (await this.workflows.listOperations()).map(mapOperationToRTO), next_cursor: null };
+    if (kind !== 'CSV' && kind !== 'IMAGE') throw new RequestError('INVALID_REQUEST');
+    return { items: (await this.workflows.listOperations(kind)).map(mapOperationToRTO), next_cursor: null };
   }
 
   @Get('workflows')

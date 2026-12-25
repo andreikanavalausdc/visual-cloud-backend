@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { extname } from 'node:path';
 
 import { Injectable } from '@nestjs/common';
 
@@ -9,7 +10,15 @@ import type { OwnerUploadParams, UploadRequestParams } from '../contracts/params
 import type { Upload } from '../entities/upload.schema';
 import { UploadError } from '../exceptions/upload.error';
 import { validateCsv } from '../helpers/validate-csv.helper';
+import { validateImage } from '../helpers/validate-image.helper';
 import { UploadsRepository } from '../repositories/uploads.repository';
+
+const formatsByExtension = new Map<string, 'CSV' | 'PNG' | 'JPEG'>([
+  ['.csv', 'CSV'],
+  ['.png', 'PNG'],
+  ['.jpg', 'JPEG'],
+  ['.jpeg', 'JPEG'],
+]);
 
 function checksum(content: Buffer): string {
   return createHash('sha256').update(content).digest('hex');
@@ -31,18 +40,22 @@ export class UploadsService {
     if (sizeBytes > maxUploadBytes) {
       throw new UploadError('UPLOAD_TOO_LARGE');
     }
-    if (!input.originalName.toLowerCase().endsWith('.csv')) {
-      throw new UploadError('UNSUPPORTED_FILE_TYPE');
+    const extension = extname(input.originalName.toLowerCase());
+    const format = formatsByExtension.get(extension || input.originalName.toLowerCase());
+    if (!format) throw new UploadError('UNSUPPORTED_FILE_TYPE');
+    if (input.kind === 'output') {
+      const expected = input.format === ',' || input.format === ';' ? 'CSV' : input.format;
+      if (expected !== format) throw new UploadError('UNSUPPORTED_FILE_TYPE');
     }
     const sha256 = checksum(input.content);
     const existing = await this.findRegisteredUpload(input);
     if (existing) {
       return this.resolveRetry(existing, input, sha256);
     }
-    validateCsv(input.content, input.kind === 'output' ? input.delimiter : ',');
+    const metadata = format === 'CSV' ? this.validateCsvFile(input) : await validateImage(input.content, format);
 
     const storageKey = randomUUID();
-    await this.storage.write(storageKey, input.content).catch(storageUnavailable);
+    await this.storage.write(storageKey, input.content, metadata.imageFormat).catch(storageUnavailable);
     // Keep the object if the database outcome is unknown. A retry resolves the same key
     // without removing bytes that a committed row may already reference.
     const published = await this.repository
@@ -51,7 +64,7 @@ export class UploadsService {
         storageKey,
         ownerId: input.ownerId,
         originalName: input.originalName,
-        mediaKind: 'CSV',
+        ...metadata,
         sizeBytes,
         sha256,
         state: 'COMPLETE',
@@ -64,7 +77,7 @@ export class UploadsService {
       return published;
     }
 
-    await this.storage.remove(storageKey).catch(storageUnavailable);
+    await this.storage.remove(storageKey, metadata.imageFormat).catch(storageUnavailable);
     return this.resolveRetry(await this.findRegisteredUpload(input), input, sha256);
   }
 
@@ -92,8 +105,9 @@ export class UploadsService {
     return (await this.requireAvailable(upload)).upload;
   }
 
-  async read(params: OwnerUploadParams): Promise<Buffer> {
-    return (await this.readFile(params)).content;
+  private validateCsvFile(input: RegisterUploadInput): Pick<Upload, 'mediaKind' | 'imageFormat' | 'width' | 'height'> {
+    validateCsv(input.content, input.kind === 'output' && input.format === ';' ? ';' : ',');
+    return { mediaKind: 'CSV', imageFormat: null, width: null, height: null };
   }
 
   async readFile(params: OwnerUploadParams): Promise<{ upload: Upload; content: Buffer }> {
@@ -126,7 +140,9 @@ export class UploadsService {
     if (upload.state === 'EXPIRED' || (upload.expiresAt !== null && upload.expiresAt.getTime() <= Date.now())) {
       throw new UploadError('UPLOAD_EXPIRED');
     }
-    const content = await this.storage.read(upload.storageKey, upload.sizeBytes).catch(storageUnavailable);
+    const content = await this.storage
+      .read(upload.storageKey, upload.sizeBytes, upload.imageFormat)
+      .catch(storageUnavailable);
     if (!content || content.length !== upload.sizeBytes || checksum(content) !== upload.sha256) {
       throw new UploadError('RESOURCE_UNAVAILABLE');
     }

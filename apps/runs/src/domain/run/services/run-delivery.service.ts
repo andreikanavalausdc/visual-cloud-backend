@@ -49,7 +49,9 @@ export class RunDeliveryService implements OnApplicationBootstrap, OnModuleDestr
             return;
           }
           const delimiter =
-            result.outcome === 'SUCCEEDED' && attempt.operation.code === 'export'
+            result.outcome === 'SUCCEEDED' &&
+            attempt.operation.input_kind !== 'IMAGE' &&
+            attempt.operation.code === 'export'
               ? csvDelimiter.parse(attempt.operation.parameters.delimiter)
               : attempt.inputDelimiter;
           await this.execution.completeAttempt(attempt, result, delimiter);

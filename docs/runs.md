@@ -1,10 +1,16 @@
 # Run execution
 
+## Image execution
+
+Use the BE-12 [image study](image-research.md) for the frozen comparison protocol. The new synthetic local profile is activated automatically only when upgrading the original local default. Existing deployments keep their active profile. Activate an image-capable AWS profile with `AWS_ENABLE_IMAGES=true` only after all services and executors have been upgraded. Without the flag the activation tool retains CSV-only behavior.
+
+Runs distinguishes operations by input kind, code and version. Older snapshots with absent kinds are CSV. For images the initial forecast projects oriented dimensions and output format. Compressed intermediate sizes are unknown. For image workflows the forecast checks later blocks against the full allowed 1-byte to 10 MiB range and flags forecasts that depend on a smaller input. These multi-step estimates are LIMITED. Comparable image observations require matching dimensions, format and operation parameters, with compressed bytes within a factor of 1.25 of the observed range. This tolerance is a provisional comparison rule, and new workloads require validation. Each dispatch checks actual input metadata, format, bytes, pixels, memory and timeout. Until comparable observations cover all eligible candidates the configured fallback order applies. The synthetic time model uses 50 ms plus 120 ms/input MP and 180 ms/output MP before the processing factor. The memory heuristic reserves 128 MiB plus 12 bytes/pixel. These are engineering estimates.
+
 ## Runs API
 
 Build and start the loopback adapter in the sibling `visual-cloud-executors` repository with
 `npm run build` and `npm run start:local`. Set the Runs service origins to Workflows, Uploads, and the adapter.
-Runs can accept requests while the adapter is unavailable. It retries pending deliveries when the adapter returns.
+Runs retries temporary local delivery errors every two seconds for up to 60 seconds from the first claim. Each HTTP dispatch has a 12-second timeout capped by the remaining window. Restarting Runs does not renew the window. Before redelivery and on expiry, Runs checks Uploads for a registered output. If it cannot verify an output at expiry, the attempt ends with EXECUTOR_ENVIRONMENT_FAILED. The AWS window remains 600 seconds.
 If the adapter permanently rejects a job, the run snapshot shows a terminal failure with a safe error code and message.
 Workflows accepts a JSON request up to 256 KiB. The local adapter allows 257 KiB for one block and its dispatch envelope.
 
@@ -65,6 +71,60 @@ are the fastest time and the lowest positive cost. Comparable observations match
 configuration, and input size band. A new profile is installed through a migration with new IDs and versions for any
 changed policy, tariffs, or runtime configurations. Existing runs continue to use their pinned profile.
 
+### Paid Worker capacity in forecasts
+
+Profiles can opt in through `policy.workerCapacity`. The forecast and each dispatch use the same pinned policy.
+Set `windowMs` to the planning window and `provisionedWorkerMs` to the sum of paid replica milliseconds in it.
+For a constant pool, multiply the window by the replica count. Include paid startup, gaps and drain time.
+Calibrate for the same Worker configuration, pool and expected arrivals. Count busy time in equivalent replica
+milliseconds. With one active job per replica, sum its processing intervals. For concurrent slots, measure occupied
+replica-equivalent time so overlapping work cannot inflate utilization. Store the closed observation totals and their
+evidence reference in `load`.
+
+The expected busy share is `u = load.busyWorkerMs / load.provisionedWorkerMs` and the idle share is `1 − u`.
+Expected busy capacity in the planning window is `provisionedWorkerMs × u`. A candidate requiring `p` processing
+milliseconds is allocated `ceil(p / u)` paid replica milliseconds. The model prices those milliseconds at the
+Worker configuration's existing resource rates and adds the dispatch charge once. The latency estimate still uses
+the end-to-end observation or duration model. The same allocation rate applies across the pool until a new
+profile is activated. Preview totals sum the selected block costs and one run overhead charge.
+
+With missing or zero busy evidence, the approximate Worker cost assigns at least one full planning window's paid
+capacity to each evaluated block, with a minimum of its active time. This gives a conservative per-block planning
+estimate that can compound when several blocks must use Worker. For capacity-aware Balanced and Cheapest, missing
+load or incomplete timing samples trigger a fallback with Worker last in the configured order. Fastest continues to
+use time evidence and the existing time-first ranking. A single eligible configured Worker remains available.
+If the pool receives no work, its provisioned spend remains a pool expense.
+
+The node details response adds optional `worker_capacity` evidence to priced Worker candidates. It exposes the
+window, source and observation totals, utilization and idle share, active and paid milliseconds, and the USD idle
+increment. The decision references the policy and tariff versions. The existing measurement importer still allocates
+observed idle charges from completed windows. Profiles and decisions without the new fields remain readable.
+
+For local testing, build Runs and activate a new profile from a base profile in the local Runs database.
+Use new IDs for `profileId` and `policyId`. Use a new versioned profile for each changed load assumption.
+
+```json
+{
+  "baseProfileId": "c7218642-5577-4a2d-b7fd-c32c2692fc79",
+  "profileId": "bb2f4d94-04ce-49df-b645-8937bdda47d2",
+  "policyId": "f885d99b-7437-4507-83de-402c2c29cf9c",
+  "workerCapacity": {
+    "windowMs": 60000,
+    "provisionedWorkerMs": 60000,
+    "load": {
+      "sourceId": "local-calibration-window",
+      "provisionedWorkerMs": 60000,
+      "busyWorkerMs": 48000
+    }
+  }
+}
+```
+
+```bash
+npx nx run runs:build
+node --env-file=envs/.env.runs dist/apps/runs/tools/runs/activate-worker-capacity-profile.js capacity.json
+```
+
 The local example shares Auth's browser origin at port 3000. In development, sign in through Auth on the configured
 hostname, then use **Try it out** from the Runs Swagger UI on the same hostname at port 3004. In production, the
 configured `APP_ORIGIN` is required. Origin failures return `403 ORIGIN_FORBIDDEN`.
@@ -79,7 +139,7 @@ new runs. Run the migrations and activate the CSV selection profile for the depl
 The deployment and acceptance procedures are in the [executor runbook](https://github.com/andreikanavalausdc/visual-cloud-executors/blob/main/infra/README.md).
 
 Runs pins the state machine ARN when it accepts a run and stores the selected environment on each attempt.
-Delivery uses a Standard execution named by the attempt UUID. The private claim endpoint issues the CSV job
+Delivery uses a Standard execution named by the attempt UUID. The private claim endpoint issues the typed job
 once, to the selected environment. Runs verifies the output registered in Uploads and can use it even if the
 Step Functions callback was lost. Runs created before AWS was enabled keep local delivery.
 
@@ -90,7 +150,7 @@ includes the observations for each attempt. Missing fields are `null`. Partial i
 recorded values, including zero. After completion, a supplement creates a new revision that can be replayed over SSE.
 
 Run duration is server time from acceptance to completion. The executor measures attempt processing from input
-retrieval through output registration. CPU seconds use the process CPU delta during CSV computation. Peak memory and
+retrieval through output registration. CPU seconds use the process CPU delta during block computation. Peak memory and
 billed duration are imported when supported by provider evidence. The AWS executor runbook explains correlation.
 
 Charges use allocated CPU and memory from the selected configuration and the tariff version pinned to the run.

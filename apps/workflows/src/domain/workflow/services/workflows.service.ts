@@ -15,8 +15,8 @@ const pageSize = 50;
 export class WorkflowsService {
   constructor(private readonly workflows: WorkflowsRepository) {}
 
-  listOperations(): Promise<OperationVersion[]> {
-    return this.workflows.listOperations();
+  listOperations(kind: 'CSV' | 'IMAGE'): Promise<OperationVersion[]> {
+    return this.workflows.listOperations(kind);
   }
 
   async list(params: ListWorkflowsParams): Promise<{ items: WorkflowListItem[]; nextCursor: string | null }> {

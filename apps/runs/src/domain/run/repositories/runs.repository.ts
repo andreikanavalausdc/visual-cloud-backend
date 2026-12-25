@@ -8,7 +8,12 @@ import { z } from 'zod';
 import type { RuntimeEnvironment } from '../../selection/contracts/selection.types';
 import type { ClaimedAttempt, CompletedAttempt } from '../contracts/attempt.types';
 import type { AttemptJobSource, ClaimAwsAttemptInput, DispatchableAttempt } from '../contracts/attempt-dispatch.types';
-import { attemptJobSource, awsAttemptWindowSeconds, dispatchableAttempt } from '../contracts/attempt-dispatch.types';
+import {
+  attemptJobSource,
+  awsAttemptWindowSeconds,
+  dispatchableAttempt,
+  localAttemptWindowSeconds,
+} from '../contracts/attempt-dispatch.types';
 import type { CreateRunInput, CreateRunSnapshot } from '../contracts/inputs/create-run.input';
 import type {
   CloseWorkerObservationWindowInput,
@@ -282,15 +287,23 @@ export class RunsRepository {
                 attempt.input_upload_id AS "inputUploadId", attempt.input_delimiter AS "inputDelimiter",
                 node.operation, node.position, (attempt.started_at IS NOT NULL) AS "wasClaimed",
                 run.aws_state_machine_arn AS "stateMachineArn", attempt.runtime_environment AS "runtimeEnvironment",
-                COALESCE(attempt.started_at, NOW()) + $1 * INTERVAL '1 second' AS "awsDeadline"
+                CASE WHEN attempt.input_kind = 'IMAGE' THEN
+                  CASE WHEN node.position = 0 THEN run.input_snapshot ELSE upstream_attempt.output END
+                END AS "imageInput",
+                COALESCE(attempt.started_at, NOW()) +
+                  (CASE WHEN run.aws_state_machine_arn IS NULL THEN $2::int ELSE $1::int END)
+                  * INTERVAL '1 second' AS "deliveryDeadline"
          FROM app.run_outbox AS outbox
          JOIN app.task_attempts AS attempt ON attempt.id = outbox.attempt_id
          JOIN app.node_executions AS node ON node.id = attempt.execution_id
          JOIN app.runs AS run ON run.id = node.run_id
+         LEFT JOIN app.node_executions AS upstream
+           ON attempt.input_kind = 'IMAGE' AND upstream.run_id = run.id AND upstream.position = node.position - 1
+         LEFT JOIN app.task_attempts AS upstream_attempt ON upstream_attempt.execution_id = upstream.id
          WHERE outbox.delivered_at IS NULL AND outbox.available_at <= NOW()
          ORDER BY outbox.available_at, outbox.attempt_id
          LIMIT 1 FOR UPDATE OF outbox SKIP LOCKED`,
-        [awsAttemptWindowSeconds],
+        [awsAttemptWindowSeconds, localAttemptWindowSeconds],
       );
       const [attempt] = dispatchableAttempt.array().parse(rows);
       if (!attempt) {
@@ -501,7 +514,8 @@ export class RunsRepository {
     params: {
       executionId: string;
       inputUploadId: string;
-      delimiter: CsvDelimiter;
+      inputKind: 'CSV' | 'IMAGE';
+      delimiter: CsvDelimiter | null;
       decisionId: string | null;
       runtimeEnvironment: RuntimeEnvironment | null;
     },
@@ -509,8 +523,8 @@ export class RunsRepository {
     const attemptId = randomUUID();
     await manager.query(
       `INSERT INTO app.task_attempts
-         (id, execution_id, input_upload_id, input_delimiter, selection_decision_id, runtime_environment)
-       VALUES ($1, $2, $3, $4, $5, $6)`,
+         (id, execution_id, input_upload_id, input_delimiter, selection_decision_id, runtime_environment,input_kind)
+       VALUES ($1,$2,$3,$4,$5,$6,$7)`,
       [
         attemptId,
         params.executionId,
@@ -518,6 +532,7 @@ export class RunsRepository {
         params.delimiter,
         params.decisionId,
         params.runtimeEnvironment,
+        params.inputKind,
       ],
     );
     await manager.query('INSERT INTO app.run_outbox (attempt_id) VALUES ($1)', [attemptId]);

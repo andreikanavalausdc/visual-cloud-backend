@@ -1,5 +1,16 @@
 # Auth, Workflows, and Uploads
 
+## Images (BE-12)
+
+Read `capabilities.supported_input_kinds`, `supported_image_formats`, `max_image_pixels` and `max_upload_bytes` from the session. Use the catalog UUID to identify a node. CSV and IMAGE both have an export operation. Mixed edges fail validation. Save the graph independently of the input upload.
+
+- `resize` v1 accepts only integer `max_width` and `max_height` in 1..20000000. Fits inside the box after EXIF orientation, preserves aspect ratio, never enlarges and produces PNG. Round the unconstrained side to the nearest pixel with halves rounded up and a minimum of one pixel.
+- `export` v1 accepts `{"format":"PNG"}` or `{"format":"JPEG","quality":85}`. JPEG quality is required in 1..100. Transparent pixels are composited onto white for JPEG. Each JPEG side must fit 65,500 pixels after orientation and any preceding resize. A wider PNG can still be uploaded and resized. Ineligible JPEG candidates report `IMAGE_DIMENSION_LIMIT_EXCEEDED`. A blocked forecast returns `NO_ELIGIBLE_RUNTIME`.
+- Use one .jpg, .jpeg or .png per request. Uploads verifies signature, full decode and the 20,000,000 pixel limit. Static PNG requires intact chunk checksums, consecutive IDAT chunks and a final IEND with no trailing bytes. IMAGE metadata includes `image_format`, oriented `width`, `height` and `decoded_pixels`. CSV retains null pixel count. The 10 MiB limit applies to each intermediate and final file too.
+- Handle 413 `UPLOAD_TOO_LARGE`, 415 `UNSUPPORTED_FILE_TYPE` and 422 `IMAGE_INVALID`, `IMAGE_ANIMATION_UNSUPPORTED` or `IMAGE_PIXEL_LIMIT_EXCEEDED`. Incompatible forecast and run inputs return 422 `INPUT_KIND_MISMATCH`. Download only when `availability.can_download` is true.
+
+Uploads retains the file when metadata publication returns an uncertain result. A retry with the same request key can recover the committed file. Inventory and safe cleanup of files without a database record belong to the retention work in US23.
+
 ## Auth API
 
 | Route                      | Expected behavior                                                                                                                        |
@@ -19,7 +30,7 @@ the original cookie. Expect `200 → 200 → 204 → 401`.
 
 | Route                                     | Behavior                                                                           |
 | ----------------------------------------- | ---------------------------------------------------------------------------------- |
-| `GET /api/v1/operations`                  | Returns the versioned Validate, Filter, Transform, and Export CSV contracts.       |
+| `GET /api/v1/operations`                  | Defaults to CSV. Use `?input_kind=IMAGE` to list Resize and Export image.          |
 | `GET /api/v1/workflows?cursor=...`        | Lists the current owner's workflows with a cursor and their latest versions.       |
 | `GET /api/v1/workflows/:id`               | Returns workflow details and the latest published version summary.                 |
 | `GET /api/v1/workflow-versions/:id`       | Returns the exact published graph and operation contracts referenced by its nodes. |
@@ -39,17 +50,17 @@ Retry with the original request key after an uncertain response.
 
 ## Uploads API
 
-| Route                                          | Behavior                                                                                                                                |
-| ---------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
-| `POST /api/v1/uploads`                         | Accepts multipart `file` and UUID `upload_request_key`. Returns 201 with confirmed CSV metadata after validating and storing the bytes. |
-| `GET /api/v1/uploads/:id`                      | Returns metadata for the current owner's available upload.                                                                              |
-| `GET /api/v1/uploads/by-request/:key`          | Recovers a completed upload by the current owner's request key.                                                                         |
-| `GET /api/v1/uploads/:id/download`             | Serves the current owner's verified CSV as an attachment using its original filename.                                                   |
-| `POST /internal/v1/attempts/:attemptId/output` | Accepts multipart `owner_id` and `file`. Registers one verified CSV output for the attempt and returns `{upload_id}`.                   |
-| `GET /internal/v1/uploads/:id?owner_id=...`    | Serves the owner's verified bytes for an executor.                                                                                      |
+| Route                                          | Behavior                                                                                                                                                    |
+| ---------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `POST /api/v1/uploads`                         | Accepts multipart `file` and UUID `upload_request_key`. Returns 201 with confirmed CSV or image metadata after validating and storing the bytes.            |
+| `GET /api/v1/uploads/:id`                      | Returns metadata for the current owner's available upload.                                                                                                  |
+| `GET /api/v1/uploads/by-request/:key`          | Recovers a completed upload by the current owner's request key.                                                                                             |
+| `GET /api/v1/uploads/:id/download`             | Serves the current owner's verified file as an attachment using its original filename.                                                                      |
+| `POST /internal/v1/attempts/:attemptId/output` | Accepts multipart `owner_id`, `file` and either CSV `delimiter` or `image_format`. Registers one verified output for the attempt and returns `{upload_id}`. |
+| `GET /internal/v1/uploads/:id?owner_id=...`    | Serves the owner's verified bytes for an executor.                                                                                                          |
 
 Browser requests carry the Auth session cookie. Upload POSTs also require the configured `Origin`. An accepted file has
-a valid UTF-8 CSV structure and is at most 10 MiB. A malformed or unfinished transfer creates no available upload.
+valid UTF-8 CSV or static JPEG/PNG content and is at most 10 MiB. A malformed or unfinished transfer creates no available upload.
 Reusing a key with identical bytes and filename returns the original upload if its stored bytes still match the
 recorded checksum. A changed request returns HTTP 409. Missing or corrupted bytes return HTTP 404. The internal
 routes use `Authorization: Bearer <UPLOADS_INTERNAL_TOKEN>`. The calling service supplies the owner and attempt IDs

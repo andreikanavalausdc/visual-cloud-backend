@@ -5,13 +5,16 @@ import type { RuntimeEnvironment } from '../../selection/contracts/selection.typ
 import { runtimeEnvironment } from '../../selection/contracts/selection.types';
 import type { ClaimedAttempt } from './attempt.types';
 import { claimedAttempt } from './attempt.types';
+import { uploadSnapshot } from './source-snapshots';
 
+export const localAttemptWindowSeconds = 60;
 export const awsAttemptWindowSeconds = 600;
 
 export const dispatchableAttempt = claimedAttempt.extend({
   stateMachineArn: stateMachineArn.nullable(),
   runtimeEnvironment: runtimeEnvironment.nullable(),
-  awsDeadline: z.date(),
+  deliveryDeadline: z.date(),
+  imageInput: uploadSnapshot.nullable(),
 });
 export type DispatchableAttempt = z.infer<typeof dispatchableAttempt> & ClaimedAttempt;
 

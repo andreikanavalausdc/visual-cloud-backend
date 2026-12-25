@@ -11,8 +11,9 @@ import {
   selectionProfile,
 } from '../../../apps/runs/src/domain/selection/contracts/selection.types';
 import { SelectionRepository } from '../../../apps/runs/src/domain/selection/repositories/selection.repository';
-import type { Plan } from './csv-protocol';
+import { imageVerification } from './image-validation';
 import { nodeEvidence, runEvidence } from './research-client';
+import type { Plan } from './study-protocol';
 
 const selection = new SelectionRepository();
 const delivery = z.object({
@@ -28,6 +29,7 @@ const observation = z.object({
   deliveries: delivery.array(),
   matchingConfiguration: z.boolean(),
   verification: z.enum(['PASSED', 'MISMATCH', 'UNVERIFIED']),
+  imageChecks: imageVerification.optional(),
   outputSha256: z.string().nullable(),
   errors: z.string().array(),
 });
@@ -99,9 +101,6 @@ export async function activateProfile(manager: EntityManager, profile: Selection
   await manager.transaction(async (transaction) => {
     await transaction.query("SELECT pg_advisory_xact_lock(hashtext('app.selection_profiles.activation'))");
     const active = await selection.findActiveProfile(transaction);
-    if (active?.id === profile.id) {
-      return;
-    }
     await transaction.query(
       'INSERT INTO app.selection_profiles (id, definition) VALUES ($1, $2) ON CONFLICT DO NOTHING',
       [profile.id, profile.definition],
@@ -119,6 +118,9 @@ export async function activateProfile(manager: EntityManager, profile: Selection
         .safeParse(matching).success
     ) {
       throw new Error('A different definition already exists for profile ' + profile.id);
+    }
+    if (active?.id === profile.id) {
+      return;
     }
     await transaction.query('UPDATE app.selection_profiles SET is_active = false WHERE is_active');
     await transaction.query('UPDATE app.selection_profiles SET is_active = true WHERE id = $1', [profile.id]);
@@ -188,6 +190,9 @@ export async function readDeliveries(manager: EntityManager, runId: string): Pro
 export const frozenCalibration = z.object({
   planSha256: z.string(),
   frozenAt: z.iso.datetime(),
+  sourceObservations: z
+    .record(z.uuid(), z.object({ index: z.int().nonnegative(), sha256: z.string().regex(/^[a-f0-9]{64}$/) }))
+    .optional(),
   profile: selectionProfile,
   sources: z.record(z.uuid(), z.object({ runId: z.uuid(), attemptId: z.uuid(), requestKey: z.uuid() }).array()),
 });

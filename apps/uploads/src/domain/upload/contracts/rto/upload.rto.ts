@@ -1,12 +1,6 @@
-export interface UploadRTO {
-  id: string;
-  original_name: string;
-  media_kind: 'CSV';
-  size_bytes: number;
-  decoded_pixels: null;
-  state: 'COMPLETE';
-  created_at: string;
-  expires_at: string | null;
-  availability: { can_download: true; reason: null };
-  validation: { state: 'PASSED'; safe_message: null };
-}
+import type {
+  AvailableFileRTO,
+  FileMetadataRTO,
+} from '../../../../../../../libs/shared/src/contracts/file-metadata.contract';
+
+export type UploadRTO = FileMetadataRTO & AvailableFileRTO;

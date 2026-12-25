@@ -6,27 +6,27 @@ interface AttemptDispatch {
   job: {
     contract_version: 1;
     attempt_id: string;
-    input_kind: 'CSV';
     operation_code: Operation['code'];
     operation_version: Operation['version'];
     parameters: Operation['parameters'];
     input: { upload_id: string };
-    input_delimiter: CsvDelimiter;
-  };
+  } & ({ input_kind: 'CSV'; input_delimiter: CsvDelimiter } | { input_kind: 'IMAGE' });
 }
-
 export function mapAttemptJobSourceToDispatch(attempt: AttemptJobSource): AttemptDispatch {
+  const { operation, inputDelimiter } = attempt;
+  if (operation.input_kind !== 'IMAGE' && !inputDelimiter) throw new Error('Missing CSV input delimiter');
   return {
     owner_id: attempt.ownerId,
     job: {
       contract_version: 1,
       attempt_id: attempt.id,
-      input_kind: 'CSV',
-      operation_code: attempt.operation.code,
-      operation_version: attempt.operation.version,
-      parameters: attempt.operation.parameters,
+      operation_code: operation.code,
+      operation_version: operation.version,
+      parameters: operation.parameters,
       input: { upload_id: attempt.inputUploadId },
-      input_delimiter: attempt.inputDelimiter,
+      ...(inputDelimiter && operation.input_kind !== 'IMAGE'
+        ? { input_kind: 'CSV', input_delimiter: inputDelimiter }
+        : { input_kind: 'IMAGE' }),
     },
   };
 }

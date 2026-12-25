@@ -5,4 +5,7 @@ interface RegisterUploadFile {
 }
 
 export type RegisterUploadInput = RegisterUploadFile &
-  ({ kind: 'input'; uploadRequestKey: string } | { kind: 'output'; attemptId: string; delimiter: ',' | ';' });
+  (
+    | { kind: 'input'; uploadRequestKey: string }
+    | { kind: 'output'; attemptId: string; format: ',' | ';' | 'PNG' | 'JPEG' }
+  );

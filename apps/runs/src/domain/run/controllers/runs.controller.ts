@@ -15,7 +15,7 @@ import type { ForecastSetRTO } from '../contracts/rto/forecast.rto';
 import type { AcceptedRunRTO, RunSnapshotRTO } from '../contracts/rto/run.rto';
 import type { RunNodeRTO } from '../contracts/rto/run-node.rto';
 import { resourceId } from '../contracts/run-identity.schema';
-import { ApiCreateRun, ApiRunEvents, ApiRunForecast, ApiRunNode } from '../decorators/run-swagger.decorator';
+import { ApiCreateRun, ApiGetRun, ApiRunEvents, ApiRunForecast, ApiRunNode } from '../decorators/run-swagger.decorator';
 import { mapForecastSetToRTO } from '../helpers/map-forecast-set-to-rto.helper';
 import { mapRunNodeToRTO } from '../helpers/map-run-node-to-rto.helper';
 import { mapAcceptedRunToRTO, mapRunSnapshotToRTO } from '../helpers/map-run-snapshot-to-rto.helper';
@@ -85,6 +85,7 @@ export class RunsController {
 
   @Get('workflow-versions/:id/runs/by-request/:requestKey')
   @Header('Cache-Control', 'no-store')
+  @ApiGetRun(true)
   async getByRequest(
     @Req() request: Request,
     @Param('id') id: string,
@@ -103,6 +104,7 @@ export class RunsController {
 
   @Get('runs/:id')
   @Header('Cache-Control', 'no-store')
+  @ApiGetRun()
   async getSnapshot(@Req() request: Request, @Param('id') id: string): Promise<RunSnapshotRTO> {
     const { ownerId } = await this.authenticate(request);
     const snapshot = await this.runs.getSnapshot({ ownerId, id: parseRunDTO(resourceId, id) }).catch(toRunHttpError);

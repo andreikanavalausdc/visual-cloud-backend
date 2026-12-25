@@ -37,7 +37,9 @@
         "commands": [
           "tsc --project tsconfig.test.json",
           "node --env-file=envs/.env.db dist/tests/test/auth.test.mjs",
-          "node --env-file=envs/.env.db dist/tests/test/uploads.test.mjs"
+          "node --env-file=envs/.env.db dist/tests/test/uploads.test.mjs",
+          "node dist/tests/test/image-verification.test.mjs",
+          "node dist/tests/test/image-decode-queue.test.mjs"
         ],
         "parallel": false
       }

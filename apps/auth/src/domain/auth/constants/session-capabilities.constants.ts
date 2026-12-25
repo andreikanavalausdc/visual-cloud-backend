@@ -1,3 +1,5 @@
+import { maxFileBytes } from '../../../../../../libs/shared/src/contracts/file-metadata.contract';
+import { imageFormat, maxImagePixels } from '../../../../../../libs/shared/src/contracts/image.contract';
 export const sessionFeatureFlags = {
   registration: false,
   workflow_management: false,
@@ -10,7 +12,9 @@ export const sessionFeatureFlags = {
 
 export const sessionCapabilities = {
   ...sessionFeatureFlags,
-  supported_input_kinds: ['CSV'],
-  max_upload_bytes: 10_485_760,
+  supported_input_kinds: ['CSV', 'IMAGE'],
+  max_image_pixels: maxImagePixels,
+  supported_image_formats: [...imageFormat.options],
+  max_upload_bytes: maxFileBytes,
   max_graph_nodes: 30,
 };

@@ -1,7 +1,8 @@
 import { z } from 'zod';
 
 import { stateMachineArn } from '../../../apps/runs/src/configs/schema.config';
-import { operation } from '../../../apps/runs/src/domain/run/contracts/operation.types';
+import type { Operation } from '../../../apps/runs/src/domain/run/contracts/operation.types';
+import { operation, operationReference } from '../../../apps/runs/src/domain/run/contracts/operation.types';
 import { runStatus } from '../../../apps/runs/src/domain/run/contracts/run-status.types';
 import { workflowGraph } from '../../../apps/runs/src/domain/run/contracts/source-snapshots';
 import {
@@ -10,8 +11,8 @@ import {
 } from '../../../apps/runs/src/domain/selection/contracts/selection.types';
 import { httpOrigin } from '../../../libs/shared/src/configs/env-schema';
 import { credentialsSchema, publicUserSchema } from '../../../libs/shared/src/contracts/users.contract';
-import type { Fixture, Mode, Plan } from './csv-protocol';
-import { modeDefinition, operations } from './csv-protocol';
+import type { Fixture, Mode, Plan } from './study-protocol';
+import { modeDefinition } from './study-protocol';
 
 export const researchEnvironment = z.object({
   APP_ORIGIN: httpOrigin,
@@ -27,22 +28,32 @@ type ResearchEnvironment = z.infer<typeof researchEnvironment>;
 
 const published = z.object({ version: z.object({ id: z.uuid() }), graph: workflowGraph });
 const catalog = z.object({
-  items: z.object({ id: z.uuid(), code: operation.shape.code, version: z.literal(1) }).array(),
+  items: z
+    .object({
+      id: z.uuid(),
+      input_kind: z.enum(['CSV', 'IMAGE']),
+      code: operationReference.shape.code,
+      version: z.literal(1),
+    })
+    .array(),
 });
 const id = z.object({ id: z.uuid() });
 const launch = z.looseObject({ run_id: z.uuid() });
-const forecast = z.object({
+export const forecastEvidence = z.looseObject({
   id: z.uuid(),
   policy_version_id: z.uuid(),
   cost_model_id: z.uuid(),
   alternatives: z
-    .object({ priority: z.string(), launch_allowed: z.boolean(), blocking_reason: z.string().nullable() })
+    .looseObject({ priority: z.string(), launch_allowed: z.boolean(), blocking_reason: z.string().nullable() })
     .array(),
 });
+const runFile = z.looseObject({ upload: id, source_attempt_id: z.uuid().optional() });
 export const runEvidence = z.looseObject({
   run: z.looseObject({ id: z.uuid(), status: runStatus, policy_version_id: z.uuid().nullable() }),
   nodes: z.looseObject({ node_id: z.uuid() }).array(),
-  results: z.looseObject({ upload: id }).array(),
+  results: runFile.array(),
+  intermediate_files: runFile.array().optional(),
+  workflow: z.object({ version: id, graph: workflowGraph }).optional(),
   measurements: z
     .looseObject({
       end_to_end_ms: z.int().nonnegative().nullable(),
@@ -53,7 +64,13 @@ export const runEvidence = z.looseObject({
 });
 export type RunEvidence = z.infer<typeof runEvidence>;
 
-const upload = z.looseObject({ id: z.uuid(), size_bytes: z.int().positive() });
+const upload = z.looseObject({
+  id: z.uuid(),
+  size_bytes: z.int().positive(),
+  width: z.int().positive().optional(),
+  height: z.int().positive().optional(),
+  image_format: z.enum(['PNG', 'JPEG']).optional(),
+});
 export const nodeEvidence = z.looseObject({
   node_id: z.uuid(),
   operation,
@@ -127,6 +144,7 @@ export class ResearchClient {
     private readonly settings: ResearchEnvironment,
     readonly ownerId: string,
     cookie: string,
+    readonly supportsImages: boolean,
   ) {
     this.headers = { Cookie: cookie, Origin: settings.APP_ORIGIN };
   }
@@ -137,7 +155,13 @@ export class ResearchClient {
       headers: { Origin: settings.APP_ORIGIN, 'Content-Type': 'application/json' },
       body: JSON.stringify({ email: settings.RESEARCH_EMAIL, password: settings.RESEARCH_PASSWORD }),
     });
-    const { user } = await json(response, z.object({ user: publicUserSchema }));
+    const { user, capabilities } = await json(
+      response,
+      z.object({
+        user: publicUserSchema,
+        capabilities: z.object({ supported_input_kinds: z.string().array() }).optional(),
+      }),
+    );
     const cookie = response.headers
       .getSetCookie()
       .map((entry) => entry.split(';')[0])
@@ -145,15 +169,29 @@ export class ResearchClient {
     if (!cookie) {
       throw new Error('Auth did not return a usable session cookie');
     }
-    return new ResearchClient(settings, user.id, cookie);
+    return new ResearchClient(
+      settings,
+      user.id,
+      cookie,
+      capabilities?.supported_input_kinds.includes('IMAGE') ?? false,
+    );
   }
 
-  async publishWorkflow(planId: string): Promise<{ workflowVersionId: string; operations: Plan['operations'] }> {
-    const { items } = await json(await this.get(this.settings.WORKFLOWS_ORIGIN, 'operations'), catalog);
+  async publishWorkflow(
+    planId: string,
+    operations: Operation[],
+    kind: 'CSV' | 'IMAGE',
+  ): Promise<{ workflowVersionId: string; operations: Plan['operations'] }> {
+    const { items } = await json(
+      await this.get(this.settings.WORKFLOWS_ORIGIN, 'operations?input_kind=' + kind),
+      catalog,
+    );
     const selected = operations.map((step) => {
-      const item = items.find(({ code, version }) => code === step.code && version === step.version);
+      const item = items.find(
+        ({ code, version, input_kind }) => input_kind === kind && code === step.code && version === step.version,
+      );
       if (!item) {
-        throw new Error('CSV operation version is missing: ' + step.code);
+        throw new Error('Operation version is missing: ' + step.code);
       }
       return { id: item.id, ...step };
     });
@@ -171,7 +209,7 @@ export class ResearchClient {
     }));
     const saved = await json(
       await this.post(this.settings.WORKFLOWS_ORIGIN, 'workflows', {
-        name: 'BE-11 CSV ' + planId,
+        name: (kind === 'IMAGE' ? 'BE-12 IMAGE ' : 'BE-11 CSV ') + planId,
         request_key: planId,
         graph: { nodes, edges },
       }),
@@ -180,10 +218,11 @@ export class ResearchClient {
     return { workflowVersionId: saved.version.id, operations: selected };
   }
 
-  async uploadFixture(fixtureId: string, content: string, requestKey: string): Promise<string> {
+  async uploadFixture(fixtureId: string, content: string | Buffer, requestKey: string): Promise<string> {
     const body = new FormData();
     body.set('upload_request_key', requestKey);
-    body.set('file', new Blob([content], { type: 'text/csv' }), fixtureId + '.csv');
+    if (typeof content === 'string') body.set('file', new Blob([content], { type: 'text/csv' }), fixtureId + '.csv');
+    else body.set('file', new Blob([Buffer.from(content)], { type: 'image/png' }), fixtureId + '.png');
     const response = await request(this.settings.UPLOADS_ORIGIN, 'uploads', {
       method: 'POST',
       headers: this.headers,
@@ -192,12 +231,12 @@ export class ResearchClient {
     return (await json(response, id)).id;
   }
 
-  async forecast(workflowVersionId: string, uploadId: string): Promise<z.infer<typeof forecast>> {
+  async forecast(workflowVersionId: string, uploadId: string): Promise<z.infer<typeof forecastEvidence>> {
     return json(
       await this.post(this.settings.RESEARCH_RUNS_ORIGIN, `workflow-versions/${workflowVersionId}/forecasts`, {
         input_upload_id: uploadId,
       }),
-      forecast,
+      forecastEvidence,
     );
   }
 

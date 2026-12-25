@@ -40,7 +40,7 @@ export class RunExecutionService {
         priority: input.priority,
         profileId: profile.id,
         upload: snapshot.input,
-        delimiter: ',',
+        delimiter: snapshot.input.media_kind === 'CSV' ? ',' : null,
       });
       if (failed) {
         await this.repository.refreshMeasurementsAndRecordSnapshot(manager, run.id);
@@ -54,7 +54,7 @@ export class RunExecutionService {
   completeAttempt(
     attempt: DispatchableAttempt,
     result: CompletedAttempt,
-    outputDelimiter: CsvDelimiter,
+    outputDelimiter: CsvDelimiter | null,
   ): Promise<void> {
     return this.repository.transaction(async (manager) => {
       if (!(await this.repository.finishClaimedAttempt(manager, attempt, result))) {
@@ -74,7 +74,7 @@ export class RunExecutionService {
     manager: EntityManager,
     attempt: DispatchableAttempt,
     output: UploadSnapshot,
-    delimiter: CsvDelimiter,
+    delimiter: CsvDelimiter | null,
   ): Promise<void> {
     const next = await this.repository.findNextExecution(manager, attempt);
     if (!next) {
@@ -104,7 +104,7 @@ export class RunExecutionService {
       executionId: string;
       position: number;
       upload: UploadSnapshot;
-      delimiter: CsvDelimiter;
+      delimiter: CsvDelimiter | null;
       operation: Operation;
       priority: RunPriority;
       profileId: string | null;
@@ -136,6 +136,7 @@ export class RunExecutionService {
     await this.repository.enqueueAttempt(manager, {
       executionId: params.executionId,
       inputUploadId: params.upload.id,
+      inputKind: params.upload.media_kind,
       delimiter: params.delimiter,
       decisionId,
       runtimeEnvironment,

@@ -336,9 +336,10 @@ interface VersionSummaryResult {
 export class WorkflowsRepository {
   constructor(private readonly database: DataSource) {}
 
-  async listOperations(): Promise<OperationVersion[]> {
+  async listOperations(kind: 'CSV' | 'IMAGE'): Promise<OperationVersion[]> {
     const rows: unknown = await this.database.query(
-      "SELECT * FROM app.operation_versions WHERE input_kind = 'CSV' AND output_kind = 'CSV' ORDER BY code, version",
+      'SELECT * FROM app.operation_versions WHERE input_kind = $1 AND output_kind = $1 ORDER BY code, version',
+      [kind],
     );
     return operationRow.array().parse(rows).map(mapOperation);
   }

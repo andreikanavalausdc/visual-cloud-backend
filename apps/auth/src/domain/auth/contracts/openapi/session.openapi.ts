@@ -20,6 +20,12 @@ export const sessionOpenApiSchema: SchemaObject = {
           items: { type: 'string' },
           example: sessionCapabilities.supported_input_kinds,
         },
+        max_image_pixels: { type: 'integer', example: sessionCapabilities.max_image_pixels },
+        supported_image_formats: {
+          type: 'array',
+          items: { type: 'string' },
+          example: sessionCapabilities.supported_image_formats,
+        },
         max_upload_bytes: { type: 'integer', example: sessionCapabilities.max_upload_bytes },
         max_graph_nodes: { type: 'integer', example: sessionCapabilities.max_graph_nodes },
       },
