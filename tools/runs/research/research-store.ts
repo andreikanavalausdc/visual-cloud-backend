@@ -101,9 +101,6 @@ export async function activateProfile(manager: EntityManager, profile: Selection
   await manager.transaction(async (transaction) => {
     await transaction.query("SELECT pg_advisory_xact_lock(hashtext('app.selection_profiles.activation'))");
     const active = await selection.findActiveProfile(transaction);
-    if (active?.id === profile.id) {
-      return;
-    }
     await transaction.query(
       'INSERT INTO app.selection_profiles (id, definition) VALUES ($1, $2) ON CONFLICT DO NOTHING',
       [profile.id, profile.definition],
@@ -121,6 +118,9 @@ export async function activateProfile(manager: EntityManager, profile: Selection
         .safeParse(matching).success
     ) {
       throw new Error('A different definition already exists for profile ' + profile.id);
+    }
+    if (active?.id === profile.id) {
+      return;
     }
     await transaction.query('UPDATE app.selection_profiles SET is_active = false WHERE is_active');
     await transaction.query('UPDATE app.selection_profiles SET is_active = true WHERE id = $1', [profile.id]);

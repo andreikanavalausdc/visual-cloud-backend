@@ -71,6 +71,60 @@ are the fastest time and the lowest positive cost. Comparable observations match
 configuration, and input size band. A new profile is installed through a migration with new IDs and versions for any
 changed policy, tariffs, or runtime configurations. Existing runs continue to use their pinned profile.
 
+### Paid Worker capacity in forecasts
+
+Profiles can opt in through `policy.workerCapacity`. The forecast and each dispatch use the same pinned policy.
+Set `windowMs` to the planning window and `provisionedWorkerMs` to the sum of paid replica milliseconds in it.
+For a constant pool, multiply the window by the replica count. Include paid startup, gaps and drain time.
+Calibrate for the same Worker configuration, pool and expected arrivals. Count busy time in equivalent replica
+milliseconds. With one active job per replica, sum its processing intervals. For concurrent slots, measure occupied
+replica-equivalent time so overlapping work cannot inflate utilization. Store the closed observation totals and their
+evidence reference in `load`.
+
+The expected busy share is `u = load.busyWorkerMs / load.provisionedWorkerMs` and the idle share is `1 − u`.
+Expected busy capacity in the planning window is `provisionedWorkerMs × u`. A candidate requiring `p` processing
+milliseconds is allocated `ceil(p / u)` paid replica milliseconds. The model prices those milliseconds at the
+Worker configuration's existing resource rates and adds the dispatch charge once. The latency estimate still uses
+the end-to-end observation or duration model. The same allocation rate applies across the pool until a new
+profile is activated. Preview totals sum the selected block costs and one run overhead charge.
+
+With missing or zero busy evidence, the approximate Worker cost assigns at least one full planning window's paid
+capacity to each evaluated block, with a minimum of its active time. This gives a conservative per-block planning
+estimate that can compound when several blocks must use Worker. For capacity-aware Balanced and Cheapest, missing
+load or incomplete timing samples trigger a fallback with Worker last in the configured order. Fastest continues to
+use time evidence and the existing time-first ranking. A single eligible configured Worker remains available.
+If the pool receives no work, its provisioned spend remains a pool expense.
+
+The node details response adds optional `worker_capacity` evidence to priced Worker candidates. It exposes the
+window, source and observation totals, utilization and idle share, active and paid milliseconds, and the USD idle
+increment. The decision references the policy and tariff versions. The existing measurement importer still allocates
+observed idle charges from completed windows. Profiles and decisions without the new fields remain readable.
+
+For local testing, build Runs and activate a new profile from a base profile in the local Runs database.
+Use new IDs for `profileId` and `policyId`. Use a new versioned profile for each changed load assumption.
+
+```json
+{
+  "baseProfileId": "c7218642-5577-4a2d-b7fd-c32c2692fc79",
+  "profileId": "bb2f4d94-04ce-49df-b645-8937bdda47d2",
+  "policyId": "f885d99b-7437-4507-83de-402c2c29cf9c",
+  "workerCapacity": {
+    "windowMs": 60000,
+    "provisionedWorkerMs": 60000,
+    "load": {
+      "sourceId": "local-calibration-window",
+      "provisionedWorkerMs": 60000,
+      "busyWorkerMs": 48000
+    }
+  }
+}
+```
+
+```bash
+npx nx run runs:build
+node --env-file=envs/.env.runs dist/apps/runs/tools/runs/activate-worker-capacity-profile.js capacity.json
+```
+
 The local example shares Auth's browser origin at port 3000. In development, sign in through Auth on the configured
 hostname, then use **Try it out** from the Runs Swagger UI on the same hostname at port 3004. In production, the
 configured `APP_ORIGIN` is required. Origin failures return `403 ORIGIN_FORBIDDEN`.

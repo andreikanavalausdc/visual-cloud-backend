@@ -73,6 +73,7 @@ const attemptMeasurements = objectSchema({
   recorded_at: timestamp,
 } satisfies Record<keyof AttemptMeasurementsRTO, SchemaObject>);
 
+type Candidate = RunNodeRTO['decisions'][number]['candidates'][number];
 const candidate = objectSchema({
   id: uuid,
   runtime_configuration: objectSchema({
@@ -93,7 +94,24 @@ const candidate = objectSchema({
   uncertainty_note: nullableText,
   observation_id: { ...uuid, nullable: true },
   sample_count: nonnegativeInt,
-} satisfies Record<keyof RunNodeRTO['decisions'][number]['candidates'][number], SchemaObject>);
+} satisfies Record<keyof Omit<Candidate, 'worker_capacity'>, SchemaObject>);
+const workerCapacity = objectSchema({
+  window_ms: positiveInt,
+  provisioned_worker_ms: positiveInt,
+  load: {
+    ...objectSchema({
+      source_id: { type: 'string' },
+      provisioned_worker_ms: positiveInt,
+      busy_worker_ms: nonnegativeInt,
+    }),
+    nullable: true,
+  },
+  utilization: { type: 'number', minimum: 0, maximum: 1, nullable: true },
+  idle_fraction: { type: 'number', minimum: 0, maximum: 1, nullable: true },
+  processing_ms: positiveInt,
+  allocated_worker_ms: { type: 'string', pattern: '^\\d+$' },
+  idle_cost: { type: 'string', pattern: predictedCostPattern.source },
+} satisfies Record<keyof NonNullable<Candidate['worker_capacity']>, SchemaObject>);
 
 const decision = objectSchema({
   id: uuid,
@@ -106,7 +124,10 @@ const decision = objectSchema({
   explanation: { type: 'string' },
   created_at: timestamp,
   sealed_at: timestamp,
-  candidates: { type: 'array', items: candidate },
+  candidates: {
+    type: 'array',
+    items: { ...candidate, properties: { ...candidate.properties, worker_capacity: workerCapacity } },
+  },
 } satisfies Record<keyof RunNodeRTO['decisions'][number], SchemaObject>);
 
 const upload = uploadOpenApiSchema(true);

@@ -102,6 +102,19 @@ const nodeDetail = z.object({
           cost_model: z.object({ id: z.uuid(), version: z.int() }),
           eligible: z.boolean(),
           exclusion_reason: z.string().nullable(),
+          predicted_cost: z.string().nullable(),
+          worker_capacity: z
+            .object({
+              window_ms: z.int().positive(),
+              provisioned_worker_ms: z.int().positive(),
+              load: z.object({ source_id: z.string(), busy_worker_ms: z.int().nonnegative() }).nullable(),
+              utilization: z.number().nullable(),
+              idle_fraction: z.number().nullable(),
+              processing_ms: z.int().positive(),
+              allocated_worker_ms: z.string(),
+              idle_cost: z.string(),
+            })
+            .optional(),
         })
         .array(),
     })
@@ -1370,6 +1383,110 @@ await test(
         constrained.estimates.find((item) => item.runtimeConfiguration.environment === 'LAMBDA')?.exclusionReason,
         'TIMEOUT_EXCEEDED',
       );
+    });
+
+    await t.test('paid Worker capacity changes forecasts and sealed dispatch decisions', async () => {
+      const { definition: base } = initialProfile;
+      const runtimes = base.runtimes.map((runtime) => ({
+        ...runtime,
+        id: randomUUID(),
+        version: runtime.version + 1,
+        cpuUnits: runtime.environment === 'WORKER' ? 1024 : runtime.cpuUnits,
+        cpuSecondNano: runtime.environment === 'WORKER' ? 1_000_000 : 0,
+        memoryGibSecondNano: 0,
+        requestNano: { WORKER: 0, LAMBDA: 50_000, FARGATE: 90_000 }[runtime.environment],
+      }));
+      const observations = runtimes.flatMap((runtime) =>
+        runtime.operations.map((operation) => ({
+          id: randomUUID(),
+          configurationId: runtime.id,
+          operation,
+          minBytes: 1,
+          maxBytes: 100,
+          sampleCount: base.policy.minimumSamples,
+          medianProcessingMs: 20,
+          medianEndToEndMs: { WORKER: 50, LAMBDA: 70, FARGATE: 200 }[runtime.environment],
+        })),
+      );
+      const firstNode = version.graph.nodes.find(({ title }) => title === 'validate');
+      assert.ok(firstNode);
+      const cases = [
+        { busyMs: 48_000, paidMs: '25', idleCost: '0.000005000', selection: 'WORKER' },
+        { busyMs: 6_000, paidMs: '200', idleCost: '0.000180000', selection: 'LAMBDA' },
+        { busyMs: undefined, paidMs: '60000', idleCost: '0.059980000', selection: 'LAMBDA' },
+        { busyMs: 0, paidMs: '60000', idleCost: '0.059980000', selection: 'LAMBDA' },
+      ];
+      try {
+        for (const { busyMs, paidMs, idleCost, selection: expected } of cases) {
+          const policy = {
+            ...base.policy,
+            id: randomUUID(),
+            version: base.policy.version + 1,
+            workerCapacity: {
+              windowMs: 60_000,
+              provisionedWorkerMs: 60_000,
+              load:
+                busyMs === undefined
+                  ? undefined
+                  : { sourceId: 'local-capacity-fixture', provisionedWorkerMs: 60_000, busyWorkerMs: busyMs },
+            },
+          };
+          const profile = { id: randomUUID(), definition: { ...base, runtimes, observations, policy } };
+          await researchStore.activateProfile(runs.source.manager, profile);
+          const firstPreview = await json(await preview(version.version.id, inputId), 201, forecastSet);
+          const secondPreview = await json(await preview(version.version.id, inputId), 201, forecastSet);
+          assert.deepEqual(firstPreview.alternatives, secondPreview.alternatives);
+          const balanced = firstPreview.alternatives.find(({ priority }) => priority === 'BALANCED');
+          const fastest = firstPreview.alternatives.find(({ priority }) => priority === 'FASTEST');
+          const selectedCostNano = expected === 'WORKER' ? 25_000 : 50_000;
+          assert.equal(
+            balanced?.predicted_cost,
+            ((base.costModel.runOverheadNano + 4 * selectedCostNano) / 1e9).toFixed(9),
+          );
+          assert.equal(balanced?.predicted_ms, base.policy.workflowOverheadMs + 4 * (expected === 'WORKER' ? 50 : 70));
+          assert.equal(fastest?.predicted_ms, base.policy.workflowOverheadMs + 4 * 50);
+          if (!busyMs) assert.match(balanced?.uncertainty_note ?? '', /Positive Worker load evidence is missing/);
+
+          const launch = {
+            workflow_version_id: version.version.id,
+            input_upload_id: inputId,
+            forecast_id: firstPreview.id,
+            priority: 'BALANCED',
+            request_key: randomUUID(),
+          };
+          const accepted = await json(await submit(launch), 201, acceptedRun);
+          assert.equal((await completed(accepted.run_id)).run.status, 'SUCCEEDED');
+          const path: string = 'runs/' + accepted.run_id + '/nodes/' + firstNode.id;
+          const details = await json(await read(path), 200, nodeDetail);
+          const [decision] = details.decisions;
+          assert.ok(decision);
+          assert.equal(decision.policy_version.id, policy.id);
+          assert.equal(decision.is_fallback, !busyMs);
+          assert.equal(
+            decision.candidates.find(({ id }) => id === decision.selected_candidate_id)?.runtime_configuration
+              .environment,
+            expected,
+          );
+          const worker = decision.candidates.find(
+            ({ runtime_configuration }) => runtime_configuration.environment === 'WORKER',
+          );
+          assert.deepEqual(worker?.worker_capacity, {
+            window_ms: 60_000,
+            provisioned_worker_ms: 60_000,
+            load: busyMs === undefined ? null : { source_id: 'local-capacity-fixture', busy_worker_ms: busyMs },
+            utilization: busyMs === undefined ? null : busyMs / 60_000,
+            idle_fraction: busyMs === undefined ? null : 1 - busyMs / 60_000,
+            processing_ms: 20,
+            allocated_worker_ms: paidMs,
+            idle_cost: idleCost,
+          });
+          await researchStore.activateProfile(runs.source.manager, initialProfile);
+          assert.equal((await json(await submit(launch), 200, acceptedRun)).run_id, accepted.run_id);
+          assert.deepEqual((await json(await read(path), 200, nodeDetail)).decisions, details.decisions);
+        }
+      } finally {
+        await researchStore.activateProfile(runs.source.manager, initialProfile);
+      }
     });
 
     await t.test('blocked previews and ineligible blocks never create an attempt for that block', async () => {

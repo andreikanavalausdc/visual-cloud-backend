@@ -7,6 +7,7 @@ import type {
   RunPriority,
   SelectionProfile,
 } from '../contracts/selection.types';
+import { estimateWorkerCapacity } from '../helpers/estimate-worker-capacity.helper';
 import type { ImageInput } from '../helpers/image-workload.helper';
 import { imageOutput, imageSampleKey } from '../helpers/image-workload.helper';
 
@@ -137,15 +138,27 @@ function estimateRuntime(params: PredictRuntimeParams, runtime: Runtime): Estima
       sampleCount: matching?.sampleCount ?? 0,
     };
   }
-  const costNano = computeCostNano(runtime, processingMs) + BigInt(runtime.requestNano);
+  const activeCostNano = computeCostNano(runtime, processingMs);
+  const capacity =
+    runtime.environment === 'WORKER' && policy.workerCapacity
+      ? estimateWorkerCapacity(policy.workerCapacity, runtime, processingMs, activeCostNano)
+      : null;
+  const missingLoad = capacity !== null && !capacity.evidence.load?.busyWorkerMs;
+  const uncertaintyNote = [
+    measured ? null : 'Insufficient comparable observations. Duration and cost are approximate.',
+    missingLoad ? 'No positive Worker load evidence. The estimate charges a paid window to this block.' : null,
+  ]
+    .filter((note) => note !== null)
+    .join(' ');
   return {
     runtimeConfiguration,
     eligible: true,
     exclusionReason: null,
     predictedMs,
-    costNano,
-    evidenceLevel: measured ? 'MEASURED' : 'LIMITED',
-    uncertaintyNote: measured ? null : 'Insufficient comparable observations. Duration and cost are approximate.',
+    costNano: (capacity?.costNano ?? activeCostNano) + BigInt(runtime.requestNano),
+    ...(capacity ? { workerCapacity: capacity.evidence } : {}),
+    evidenceLevel: measured && !missingLoad ? 'MEASURED' : 'LIMITED',
+    uncertaintyNote: uncertaintyNote || null,
     observationId: matching?.id ?? null,
     sampleCount: matching?.sampleCount ?? 0,
   };
@@ -160,10 +173,24 @@ export function predictRuntime(params: PredictRuntimeParams): RuntimePrediction 
   const estimates = definition.runtimes.map((runtime) => estimateRuntime(params, runtime));
   const eligible = estimates.filter((estimate) => estimate.eligible);
   const ranked = eligible.filter(isRankable);
+  const costAware = priority !== 'FASTEST';
+  const capacityAware = definition.policy.workerCapacity !== undefined;
+  const missingLoad =
+    costAware && ranked.some(({ workerCapacity }) => workerCapacity && !workerCapacity.load?.busyWorkerMs);
   const complete =
-    ranked.length === eligible.length && ranked.every((estimate) => estimate.evidenceLevel === 'MEASURED');
+    ranked.length === eligible.length &&
+    ranked.every((estimate) => estimate.sampleCount >= definition.policy.minimumSamples) &&
+    !missingLoad;
   if (!complete) {
-    for (const environment of definition.policy.fallbackOrder) {
+    const { fallbackOrder } = definition.policy;
+    const fallback =
+      capacityAware && costAware
+        ? [
+            ...fallbackOrder.filter((environment) => environment !== 'WORKER'),
+            ...fallbackOrder.filter((environment) => environment === 'WORKER'),
+          ]
+        : fallbackOrder;
+    for (const environment of fallback) {
       const options = ranked.filter((estimate) => estimate.runtimeConfiguration.environment === environment);
       const selected = options.sort((left, right) =>
         left.runtimeConfiguration.id.localeCompare(right.runtimeConfiguration.id),
@@ -173,7 +200,11 @@ export function predictRuntime(params: PredictRuntimeParams): RuntimePrediction 
           estimates,
           selected,
           isFallback: true,
-          explanation: 'Comparable observations are incomplete. Used the configured fallback order.',
+          explanation: missingLoad
+            ? 'Positive Worker load evidence is missing. Used the cost-aware fallback, preferring other runtimes.'
+            : capacityAware && costAware
+              ? 'Comparable observations are incomplete. Used the cost-aware fallback, preferring other runtimes.'
+              : 'Comparable observations are incomplete. Used the configured fallback order.',
           failureCode: null,
         };
       }

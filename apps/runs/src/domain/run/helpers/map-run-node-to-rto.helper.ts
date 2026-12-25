@@ -28,7 +28,7 @@ export function mapRunNodeToRTO(node: RunNode): RunNodeRTO {
       created_at: decision.createdAt,
       sealed_at: decision.sealedAt,
       candidates: decision.candidates.map((candidate) => {
-        const { runtimeConfiguration: runtime } = candidate;
+        const { runtimeConfiguration: runtime, workerCapacity } = candidate;
         return {
           id: candidate.id,
           runtime_configuration: {
@@ -49,6 +49,24 @@ export function mapRunNodeToRTO(node: RunNode): RunNodeRTO {
           uncertainty_note: candidate.uncertaintyNote,
           observation_id: candidate.observationId,
           sample_count: candidate.sampleCount,
+          ...(workerCapacity && {
+            worker_capacity: {
+              window_ms: workerCapacity.windowMs,
+              provisioned_worker_ms: workerCapacity.provisionedWorkerMs,
+              load: workerCapacity.load
+                ? {
+                    source_id: workerCapacity.load.sourceId,
+                    provisioned_worker_ms: workerCapacity.load.provisionedWorkerMs,
+                    busy_worker_ms: workerCapacity.load.busyWorkerMs,
+                  }
+                : null,
+              utilization: workerCapacity.utilization,
+              idle_fraction: workerCapacity.idleFraction,
+              processing_ms: workerCapacity.processingMs,
+              allocated_worker_ms: workerCapacity.allocatedWorkerMs,
+              idle_cost: workerCapacity.idleCost,
+            },
+          }),
         };
       }),
     })),
