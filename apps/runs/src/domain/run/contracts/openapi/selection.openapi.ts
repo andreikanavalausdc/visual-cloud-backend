@@ -35,7 +35,7 @@ const alternative = objectSchema({
   blocking_reason: { type: 'string', nullable: true, enum: [...forecastBlockReason.options, null] },
 } satisfies Record<keyof ForecastSetRTO['alternatives'][number], SchemaObject>);
 
-export const forecastSetOpenApiSchema = objectSchema({
+const forecastSetSchema = objectSchema({
   id: uuid,
   workflow_version_id: uuid,
   input_upload_id: uuid,
@@ -46,6 +46,18 @@ export const forecastSetOpenApiSchema = objectSchema({
   currency,
   rate_date: date,
   accounting_scope: { type: 'string' },
+  recommended_priority: {
+    type: 'string',
+    nullable: true,
+    enum: [...runPriority.options, null],
+    description: 'Advisory only. Never override a user choice.',
+  },
+  recommendation_reason: {
+    type: 'string',
+    nullable: true,
+    minLength: 1,
+    description: 'Short English explanation for display. Do not parse it as a decision code.',
+  },
   alternatives: {
     type: 'array',
     items: alternative,
@@ -53,6 +65,24 @@ export const forecastSetOpenApiSchema = objectSchema({
     maxItems: runPriority.options.length,
   },
 } satisfies Record<keyof ForecastSetRTO, SchemaObject>);
+
+const noRecommendation: SchemaObject = { type: 'string', nullable: true, enum: [null] };
+export const forecastSetOpenApiSchema: SchemaObject = {
+  ...forecastSetSchema,
+  oneOf: [
+    {
+      type: 'object',
+      properties: {
+        recommended_priority: { type: 'string', enum: runPriority.options },
+        recommendation_reason: { type: 'string', minLength: 1 },
+      },
+    },
+    {
+      type: 'object',
+      properties: { recommended_priority: noRecommendation, recommendation_reason: noRecommendation },
+    },
+  ],
+};
 
 const costModel = objectSchema({
   id: uuid,

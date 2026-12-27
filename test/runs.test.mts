@@ -65,13 +65,15 @@ const runUpload = uploadSnapshot.options[0].omit({ availability: true, state: tr
   ]),
 );
 const fileReference = z.object({ upload: runUpload, source_attempt_id: z.uuid() });
-const forecastSet = z.object({
+const forecastFields = z.object({
   id: z.uuid(),
   policy_version_id: z.uuid(),
   cost_model_id: z.uuid(),
+  recommended_priority: runStatus.runPriority.nullable(),
+  recommendation_reason: z.string().trim().min(1).nullable(),
   alternatives: z
     .object({
-      priority: z.string(),
+      priority: runStatus.runPriority,
       predicted_ms: z.int().positive().nullable(),
       predicted_cost: z
         .string()
@@ -84,6 +86,12 @@ const forecastSet = z.object({
     })
     .array(),
 });
+const forecastSet = forecastFields.refine(({ recommended_priority, recommendation_reason, alternatives }) =>
+  recommended_priority === null
+    ? recommendation_reason === null
+    : recommendation_reason !== null &&
+      alternatives.some((item) => item.priority === recommended_priority && item.launch_allowed),
+);
 const nodeDetail = z.object({
   execution_id: z.uuid(),
   status: z.string(),
@@ -519,6 +527,8 @@ await test(
       assert.ok(alternative.predicted_ms && alternative.predicted_cost);
       assert.match(alternative.uncertainty_note ?? '', /Insufficient comparable observations/);
     }
+    assert.equal(forecast.recommended_priority, null);
+    assert.equal(forecast.recommendation_reason, null);
     const original = {
       request_key: randomUUID(),
       workflow_version_id: version.version.id,
@@ -587,7 +597,18 @@ await test(
       });
       const forecastSchema = z.object({
         required: z.string().array(),
+        oneOf: z.array(z.unknown()).length(2),
         properties: z.object({
+          recommended_priority: z.object({
+            type: z.literal('string'),
+            nullable: z.literal(true),
+            enum: z.array(z.string().nullable()),
+          }),
+          recommendation_reason: z.object({
+            type: z.literal('string'),
+            nullable: z.literal(true),
+            minLength: z.literal(1),
+          }),
           alternatives: z.object({
             type: z.literal('array'),
             minItems: z.literal(3),
@@ -650,7 +671,13 @@ await test(
         'FASTEST',
         'CHEAPEST',
       ]);
-      assert.ok(forecastResponse.required.includes('alternatives'));
+      assert.deepEqual(forecastResponse.properties.recommended_priority.enum, [
+        ...forecastResponse.properties.alternatives.items.properties.priority.enum,
+        null,
+      ]);
+      for (const field of ['alternatives', 'recommended_priority', 'recommendation_reason']) {
+        assert.ok(forecastResponse.required.includes(field));
+      }
       const nodeResponse =
         swagger.paths['/api/v1/runs/{runId}/nodes/{nodeId}'].get.responses['200'].content['application/json'].schema;
       assert.ok(nodeResponse.required.includes('decisions') && nodeResponse.required.includes('attempts'));
@@ -1214,6 +1241,7 @@ await test(
       const profile = await runs.source.transaction((manager) => decisions.findActiveProfile(manager));
       const storedRun = await repository.getSnapshot({ ownerId, id: first.run_id });
       assert.ok(profile && storedRun);
+      assert.equal(storedRun.run.priority, original.priority);
       const command = {
         executionId: validateResult.execution_id,
         attempt: 1,
@@ -1436,6 +1464,8 @@ await test(
           const firstPreview = await json(await preview(version.version.id, inputId), 201, forecastSet);
           const secondPreview = await json(await preview(version.version.id, inputId), 201, forecastSet);
           assert.deepEqual(firstPreview.alternatives, secondPreview.alternatives);
+          assert.equal(firstPreview.recommended_priority, secondPreview.recommended_priority);
+          assert.equal(firstPreview.recommendation_reason, secondPreview.recommendation_reason);
           const balanced = firstPreview.alternatives.find(({ priority }) => priority === 'BALANCED');
           const fastest = firstPreview.alternatives.find(({ priority }) => priority === 'FASTEST');
           const selectedCostNano = expected === 'WORKER' ? 25_000 : 50_000;
@@ -1454,7 +1484,12 @@ await test(
             priority: 'BALANCED',
             request_key: randomUUID(),
           };
-          const accepted = await json(await submit(launch), 201, acceptedRun);
+          const accepted = await json(
+            await submit(launch),
+            201,
+            acceptedRun.extend({ priority: runStatus.runPriority }),
+          );
+          assert.equal(accepted.priority, launch.priority);
           assert.equal((await completed(accepted.run_id)).run.status, 'SUCCEEDED');
           const path: string = 'runs/' + accepted.run_id + '/nodes/' + firstNode.id;
           const details = await json(await read(path), 200, nodeDetail);
@@ -1519,6 +1554,8 @@ await test(
         'FORECAST_STALE',
       );
       const blocked = await json(await preview(version.version.id, inputId), 201, forecastSet);
+      assert.equal(blocked.recommended_priority, null);
+      assert.equal(blocked.recommendation_reason, null);
       assert.ok(
         blocked.alternatives.every((item) => !item.launch_allowed && item.blocking_reason === 'NO_ELIGIBLE_RUNTIME'),
       );

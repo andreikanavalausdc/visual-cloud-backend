@@ -95,3 +95,24 @@ the current size and checksum. A foreign or unknown ID returns `404 RESOURCE_UNA
 PostgreSQL stores the checksum, size, owner, and request or attempt binding. The file directory stores the bytes.
 If metadata publication has an uncertain outcome, the service preserves the written object so retries can recover a
 committed upload. Keep the directory alongside the Uploads database when backing up or moving a local environment.
+
+### Result previews (BE-14.7)
+
+Use the existing session and `GET /api/v1/uploads/:id/download` on demand. A successful response is HTTP 200 with
+the **entire file** as an attachment, `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`. The API has
+no byte-range or row-limit contract. Check the run's upload metadata **before** fetching. Require `state=COMPLETE`,
+`availability.can_download=true` and a future or null `expires_at` for both actions.
+
+| Media | Client preview limits (inclusive)                         | Response type               |
+| ----- | --------------------------------------------------------- | --------------------------- |
+| CSV   | `size_bytes` ≤ 1,048,576                                  | `text/csv` (UTF-8)          |
+| IMAGE | `size_bytes` ≤ 5,242,880 and `decoded_pixels` ≤ 8,000,000 | `image/png` or `image/jpeg` |
+
+- For `media_kind=CSV`, allow a UTF-8 BOM and render the header and up to 50 **records** as plain text.
+  Preserve quoted delimiters, escaped quotes and embedded newlines. A header alone means zero data rows.
+  Use the Export delimiter when known. Otherwise use a CSV parser to detect a comma or semicolon.
+- For `media_kind=IMAGE`, check `image_format` (PNG or JPEG), positive `width` and `height`, and
+  `width × height = decoded_pixels`. Preserve the aspect ratio and revoke the Blob URL when closing the preview.
+- Offer only the permitted download for unknown sizes, incomplete image metadata, files above the preview limits,
+  an unexpected content type or a parsing failure. Abort pending requests when closing the preview.
+- On 401 restore the session. On loss of access, 404 or 410, close the preview, hide both actions and refresh metadata.

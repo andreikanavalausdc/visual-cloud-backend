@@ -47,6 +47,16 @@ async function assertError(response: Response, status: number, code: string): Pr
   assert.equal(z.object({ error: z.object({ code: z.string() }) }).parse(payload).error.code, code);
 }
 
+async function assertAttachment(response: Response, name: string, type: string, bytes: Buffer): Promise<void> {
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('content-type'), type);
+  assert.equal(response.headers.get('content-disposition'), 'attachment; filename="' + name + '"');
+  assert.equal(response.headers.get('cache-control'), 'no-store');
+  assert.equal(response.headers.get('x-content-type-options'), 'nosniff');
+  assert.equal(response.headers.get('content-range'), null);
+  assert.deepEqual(Buffer.from(await response.arrayBuffer()), bytes);
+}
+
 function address(server: { address(): unknown }): string {
   const value = z.object({ port: z.number() }).parse(server.address());
   return 'http://127.0.0.1:' + value.port;
@@ -261,6 +271,8 @@ await test('BE-05 Uploads over HTTP, PostgreSQL and a private file directory', a
   await t.test('checks expiry and deletion at download time without revealing the file to another owner', async () => {
     const accepted = await readUpload(await send(randomUUID()), 201);
     const url = origin + publicPath + '/' + accepted.id + '/download';
+    await assertError(await fetch(url), 401, 'AUTH_REQUIRED');
+    await assertError(await fetch(url, { headers: { Cookie: otherCookie } }), 404, 'RESOURCE_UNAVAILABLE');
     const now = Date.now();
     await uploads.update(accepted.id, { createdAt: new Date(now - 2000), expiresAt: new Date(now - 1000) });
     await assertError(await fetch(url, { headers: ownerHeaders }), 410, 'UPLOAD_EXPIRED');
@@ -375,6 +387,8 @@ await test('BE-05 Uploads over HTTP, PostgreSQL and a private file directory', a
     const record = await uploads.findOneByOrFail({ sourceAttemptId: attemptId });
     assert.equal(record.id, id);
     assert.equal(record.ownerId, ownerId);
+    const headerOnly = await fetch(origin + publicPath + '/' + id + '/download', { headers: ownerHeaders });
+    await assertAttachment(headerOnly, 'output.csv', 'text/csv; charset=utf-8', Buffer.from(output));
     await assertError(await sendOutput(content), 409, 'ATTEMPT_OUTPUT_CONFLICT');
     await assertError(await sendOutput(output, otherId), 409, 'ATTEMPT_OUTPUT_CONFLICT');
 
@@ -397,6 +411,50 @@ await test('BE-05 Uploads over HTTP, PostgreSQL and a private file directory', a
     );
     assert.equal(await uploads.countBy({ sourceAttemptId: attemptId }), 1);
   });
+
+  await t.test('BE-14.7 delivers the entire quoted CSV even when the client requests a byte range', async () => {
+    const csv = '\uFEFFid;notes\r\n1;"first; line\r\nsecond ""line"""\r\n' + '2;ok\r\n'.repeat(50);
+    const form = new FormData();
+    form.set('owner_id', ownerId);
+    form.set('delimiter', ';');
+    form.set('file', new Blob([csv]), 'export.csv');
+    const output = await fetch(origin + '/internal/v1/attempts/' + randomUUID() + '/output', {
+      method: 'POST',
+      headers: authHeaders,
+      body: form,
+    });
+    assert.equal(output.status, 201);
+    const id = outputReference.parse(await output.json()).upload_id;
+    const response = await fetch(origin + publicPath + '/' + id + '/download', {
+      headers: { ...ownerHeaders, Range: 'bytes=0-15' },
+    });
+    await assertAttachment(response, 'export.csv', 'text/csv; charset=utf-8', Buffer.from(csv));
+  });
+
+  await t.test('BE-14.7 downloads the original PNG and JPEG with matching metadata', async () => {
+    const jpeg = await sharp(splitPng).jpeg().toBuffer();
+    for (const [format, bytes] of [
+      ['PNG', splitPng],
+      ['JPEG', jpeg],
+    ] satisfies [string, Buffer][]) {
+      const name = 'preview.' + format.toLowerCase();
+      const response = await send(randomUUID(), Buffer.from(bytes), name);
+      assert.equal(response.status, 201);
+      const metadata = uploadResponse
+        .extend({
+          media_kind: z.literal('IMAGE'),
+          image_format: z.literal(format),
+          width: z.literal(1),
+          height: z.literal(1),
+          decoded_pixels: z.literal(1),
+          size_bytes: z.literal(bytes.length),
+        })
+        .parse(await response.json());
+      const image = await fetch(origin + publicPath + '/' + metadata.id + '/download', { headers: ownerHeaders });
+      await assertAttachment(image, name, 'image/' + format.toLowerCase(), bytes);
+    }
+  });
+
   await t.test('recovers the committed image when the publish acknowledgement is lost', async (subtest) => {
     const repository = app.get(uploadsRepository.UploadsRepository);
     const publish = repository.publish.bind(repository);

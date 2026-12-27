@@ -28,6 +28,25 @@ published workflow version, input upload, and active selection profile. A new ru
 returns `409 FORECAST_STALE`. An accepted request remains replayable after expiry. Earlier local clients can still omit
 `forecast_id` or send `"local"`. Those requests select runtimes under the active profile.
 
+### Forecast recommendations
+
+The forecast response includes `recommended_priority` and `recommendation_reason` at the top level. Both are null
+when no clear recommendation is available. Otherwise the first is `BALANCED`, `FASTEST` or `CHEAPEST`. The second is
+a short English explanation for display. Older servers may omit both fields.
+
+The server compares the final estimates for the current input and model, after any forecast adjustments.
+At least two priorities must allow launch. Each allowed priority needs both a time and a cost with `MEASURED` or
+`LIMITED` evidence. Blocked priorities are excluded. The recommendation is the unique priority that minimizes both
+time and modeled cost, comparing all nine fractional digits before display rounding. A trade-off or a tie for the
+best pair leaves both fields null. For example, with equal times and a uniquely lowest cost for `CHEAPEST`, the
+response includes `"recommended_priority": "CHEAPEST"` and
+`"recommendation_reason": "Lowest modeled cost at the same estimated time."`
+
+Keep the evidence and uncertainty notes visible. The recommendation is advisory. The client keeps the user's
+selection and sends that priority when creating a run. Discard the badge when the input, workflow version or
+active model changes, when the forecast expires, or after `409 FORECAST_STALE`. Fetch a fresh forecast before
+showing a new recommendation.
+
 ### Browser run updates
 
 Read `GET /api/v1/runs/:id` and open an `EventSource` for `/api/v1/runs/:id/events?after_revision=<revision>`.

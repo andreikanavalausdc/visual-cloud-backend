@@ -102,8 +102,19 @@ export async function verifyImageRun(
 
   const forecastSchema = z.object({
     id: z.uuid(),
+    recommended_priority: z.null(),
+    recommendation_reason: z.null(),
     alternatives: z.object({ launch_allowed: z.boolean(), blocking_reason: z.string().nullable() }).array().length(3),
   });
+  // The initial profile uses the same fallback for each priority, so no mode wins a tied forecast.
+  const forecastContract = responseSchema(runsApi, '/api/v1/workflow-versions/{id}/forecasts', 'post', 201);
+  async function readForecast(inputId: string, versionId?: string) {
+    const response = await preview(inputId, versionId);
+    assert.equal(response.status, 201);
+    const payload: unknown = await response.json();
+    assertResponse(forecastContract, payload);
+    return forecastSchema.parse(payload);
+  }
   for (const [width, height, expectedHeight] of [
     [160, 120, 60],
     [320, 120, 30],
@@ -133,7 +144,7 @@ export async function verifyImageRun(
 
     if (wide) {
       const full = z.object({ version: z.object({ id: z.uuid() }) }).parse(await (await save(85, width)).json());
-      const blocked = forecastSchema.parse(await (await preview(input.id, full.version.id)).json());
+      const blocked = await readForecast(input.id, full.version.id);
       assert.ok(
         blocked.alternatives.every((item) => !item.launch_allowed && item.blocking_reason === 'NO_ELIGIBLE_RUNTIME'),
       );
@@ -145,7 +156,7 @@ export async function verifyImageRun(
       assert.equal(failed.results.length, 0);
     }
 
-    const forecast = forecastSchema.parse(await (await preview(input.id)).json());
+    const forecast = await readForecast(input.id);
     assert.ok(forecast.alternatives.every((item) => item.launch_allowed));
     const result = await complete(await start(input.id, forecast.id));
     assert.equal(result.run.status, 'SUCCEEDED');
