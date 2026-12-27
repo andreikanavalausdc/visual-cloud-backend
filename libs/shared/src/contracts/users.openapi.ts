@@ -1,6 +1,6 @@
 import type { SchemaObject } from '@nestjs/swagger';
 
-import { nullSchema, objectSchema } from '../../../bootstrap/src/openapi-schema';
+import { nullSchema, objectSchema, uuidSchema } from '../../../bootstrap/src/openapi-schema';
 import { avatarColor } from './user-profile';
 
 const email: SchemaObject = {
@@ -20,10 +20,15 @@ export const credentialsOpenApiSchema: SchemaObject = {
   },
 };
 
+const token: SchemaObject = {
+  type: 'string',
+  pattern: '^[A-Za-z0-9_-]{43}$',
+  minLength: 43,
+  maxLength: 43,
+  writeOnly: true,
+};
 export const resendVerificationOpenApiSchema = objectSchema({ email });
-export const confirmEmailOpenApiSchema = objectSchema({
-  token: { type: 'string', pattern: '^[A-Za-z0-9_-]{43}$', minLength: 43, maxLength: 43, writeOnly: true },
-});
+export const confirmEmailOpenApiSchema = objectSchema({ token });
 
 const tokenDigest: SchemaObject = {
   type: 'string',
@@ -35,6 +40,29 @@ const tokenDigest: SchemaObject = {
 export const issueVerificationOpenApiSchema = objectSchema({ email, token_hash: tokenDigest });
 export const verificationDigestOpenApiSchema = objectSchema({ token_hash: tokenDigest });
 export const verificationResultOpenApiSchema = objectSchema({ success: { type: 'boolean' } });
+
+const newPassword: SchemaObject = {
+  type: 'string',
+  format: 'password',
+  writeOnly: true,
+  minLength: 15,
+  maxLength: 1024,
+  description: 'At least 15 Unicode code points and at most 1024 UTF-16 code units. Whitespace is preserved.',
+};
+
+export const credentialVersionOpenApiSchema: SchemaObject = { type: 'integer', minimum: 0, maximum: 2147483647 };
+export const requestPasswordResetOpenApiSchema = objectSchema({ email });
+export const confirmPasswordResetOpenApiSchema = objectSchema({ token, new_password: newPassword });
+export const internalConfirmPasswordResetOpenApiSchema = objectSchema({
+  token_hash: tokenDigest,
+  new_password: newPassword,
+});
+export const passwordResetReplyOpenApiSchema = objectSchema({
+  reset: {
+    ...objectSchema({ user_id: uuidSchema, credential_version: { ...credentialVersionOpenApiSchema, minimum: 1 } }),
+    nullable: true,
+  },
+});
 
 export const registrationOpenApiSchema: SchemaObject = {
   type: 'object',
@@ -49,14 +77,7 @@ export const registrationOpenApiSchema: SchemaObject = {
       pattern: '^[a-z0-9][a-z0-9_.-]{2,31}$',
       description: 'The pattern applies after trimming whitespace and converting to lowercase.',
     },
-    password: {
-      type: 'string',
-      format: 'password',
-      writeOnly: true,
-      minLength: 15,
-      maxLength: 1024,
-      description: 'At least 15 Unicode code points and at most 1024 UTF-16 code units. Whitespace is preserved.',
-    },
+    password: newPassword,
   },
 };
 
@@ -104,7 +125,11 @@ export const userReplyOpenApiSchema: SchemaObject = {
 
 export const credentialReplyOpenApiSchema: SchemaObject = {
   oneOf: [
-    objectSchema({ user: publicUserOpenApiSchema, email_verified: { type: 'boolean', enum: [true] } }),
+    objectSchema({
+      user: publicUserOpenApiSchema,
+      email_verified: { type: 'boolean', enum: [true] },
+      credential_version: credentialVersionOpenApiSchema,
+    }),
     objectSchema({ user: nullSchema, email_verified: { type: 'boolean', enum: [false] } }),
     objectSchema({ user: nullSchema }),
   ],

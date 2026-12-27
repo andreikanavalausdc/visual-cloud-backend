@@ -1,5 +1,5 @@
 import { Injectable } from '@nestjs/common';
-import { DataSource, LessThanOrEqual, MoreThan } from 'typeorm';
+import { DataSource, LessThan, LessThanOrEqual, MoreThan } from 'typeorm';
 
 import { sessionSchema } from '../entities/session.schema';
 
@@ -7,23 +7,32 @@ import { sessionSchema } from '../entities/session.schema';
 export class SessionsRepository {
   constructor(private readonly source: DataSource) {}
 
-  async create(tokenHash: string, userId: string, expiresAt: Date, previous: string | undefined): Promise<void> {
+  async create(
+    tokenHash: string,
+    userId: string,
+    credentialVersion: number,
+    expiresAt: Date,
+    previous: string | undefined,
+  ): Promise<void> {
     await this.source.transaction(async (manager) => {
       const sessions = manager.getRepository(sessionSchema);
       await sessions.delete({ expiresAt: LessThanOrEqual(new Date()) });
       if (previous !== undefined) {
         await sessions.delete({ tokenHash: previous });
       }
-      await sessions.insert({ tokenHash, userId, expiresAt });
+      await sessions.insert({ tokenHash, userId, credentialVersion, expiresAt });
     });
   }
 
-  async findUser(tokenHash: string): Promise<string | null> {
-    const session = await this.source.getRepository(sessionSchema).findOneBy({
+  findSession(tokenHash: string): Promise<{ userId: string; credentialVersion: number } | null> {
+    return this.source.getRepository(sessionSchema).findOneBy({
       tokenHash,
       expiresAt: MoreThan(new Date()),
     });
-    return session?.userId ?? null;
+  }
+
+  async revokeOlder(userId: string, credentialVersion: number): Promise<void> {
+    await this.source.getRepository(sessionSchema).delete({ userId, credentialVersion: LessThan(credentialVersion) });
   }
 
   async revoke(tokenHash: string): Promise<void> {

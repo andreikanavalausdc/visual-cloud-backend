@@ -271,12 +271,13 @@ await test(
     const users = await provision(usersDatabase.usersDataSource, 0);
     await users.source.query(await readFile('docker/postgres/users.sql', 'utf8'));
     await users.source.query(await readFile('docker/postgres/users-email-verification.sql', 'utf8'));
+    await users.source.query(await readFile('docker/postgres/users-password-reset.sql', 'utf8'));
     await users.source.query(await readFile('docker/postgres/users-profile.sql', 'utf8'));
     const usersHttp = await usersApp.createUsersApp({ ...users.config, USERS_INTERNAL_TOKEN, APP_PORT: 3001 });
     apps.add(usersHttp);
     await usersHttp.listen(0, '127.0.0.1');
 
-    const auth = await provision(authDatabase.authDataSource, 2);
+    const auth = await provision(authDatabase.authDataSource, 3);
     const authHttp = await authApp.createAuthApp(
       {
         ...auth.config,

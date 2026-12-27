@@ -12,6 +12,7 @@ export const authEnvironment = databaseEnvironment.extend({
   APP_PORT: port.default(3000),
   AUTH_ADVERTISE_IMAGES: z.enum(['true', 'false']).optional(),
   AUTH_SELF_REGISTRATION: z.enum(['true', 'false']).optional(),
+  AUTH_PASSWORD_RESET_EMAILS: z.enum(['true', 'false']).optional(),
 });
 
 export type AuthEnvironment = z.infer<typeof authEnvironment>;

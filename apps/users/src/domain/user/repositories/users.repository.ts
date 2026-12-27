@@ -3,8 +3,12 @@ import { DataSource, IsNull, Not } from 'typeorm';
 import { z } from 'zod';
 
 import type { UserProfile } from '../../../../../../libs/shared/src/contracts/user-profile';
-import type { ProfileUpdate } from '../../../../../../libs/shared/src/contracts/users.contract';
-import { publicUserSchema, verificationResultSchema } from '../../../../../../libs/shared/src/contracts/users.contract';
+import type { PasswordResetResult, ProfileUpdate } from '../../../../../../libs/shared/src/contracts/users.contract';
+import {
+  passwordResetResult,
+  publicUserSchema,
+  verificationResultSchema,
+} from '../../../../../../libs/shared/src/contracts/users.contract';
 import type { User } from '../entities/user.schema';
 import { userSchema } from '../entities/user.schema';
 
@@ -45,10 +49,23 @@ export class UsersRepository {
     return z.tuple([verificationResultSchema]).parse(rows)[0].success;
   }
 
-  async updateProfile(id: string, changes: ProfileUpdate): Promise<UserProfile | null> {
+  async issuePasswordReset(email: string, digest: string): Promise<boolean> {
+    const rows: unknown = await this.source.query('SELECT app.issue_password_reset($1, $2) AS success', [
+      email,
+      digest,
+    ]);
+    return z.tuple([verificationResultSchema]).parse(rows)[0].success;
+  }
+
+  async resetPassword(digest: string, passwordHash: string): Promise<PasswordResetResult | null> {
+    const rows: unknown = await this.source.query('SELECT * FROM app.reset_password($1, $2)', [digest, passwordHash]);
+    return z.array(passwordResetResult).max(1).parse(rows)[0] ?? null;
+  }
+
+  async updateProfile(id: string, changes: ProfileUpdate, credentialVersion: number): Promise<UserProfile | null> {
     const rows: unknown = await this.source.query(
-      'SELECT jsonb_strip_nulls(to_jsonb(profile)) AS updated FROM app.update_profile($1, $2) AS profile',
-      [id, JSON.stringify(changes)],
+      'SELECT jsonb_strip_nulls(to_jsonb(profile)) AS updated FROM app.update_profile($1, $2, $3) AS profile',
+      [id, JSON.stringify(changes), credentialVersion],
     );
     return z.array(z.object({ updated: publicUserSchema })).parse(rows)[0]?.updated ?? null;
   }
@@ -62,7 +79,9 @@ export class UsersRepository {
       .getOne();
   }
 
-  findActive(id: string): Promise<User | null> {
-    return this.source.getRepository(userSchema).findOneBy({ id, isActive: true, emailVerifiedAt: Not(IsNull()) });
+  findActive(id: string, credentialVersion: number): Promise<User | null> {
+    return this.source
+      .getRepository(userSchema)
+      .findOneBy({ id, credentialVersion, isActive: true, emailVerifiedAt: Not(IsNull()) });
   }
 }

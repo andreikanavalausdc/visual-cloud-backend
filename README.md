@@ -44,7 +44,7 @@ when script execution policy blocks `npm`.
 
 Compose starts one PostgreSQL 17 container on `127.0.0.1:5434`, with separate databases and roles for each application.
 The first startup creates the Users tables and functions. The Users role reads `app.users` and can call the
-registration, verification and profile functions. Auth owns its separate database and runs the session
+registration, verification, password reset and profile functions. Auth owns its separate database and runs the session
 migrations. Workflows, Uploads, and Runs provision their databases and roles from `envs/.env.db`
 before applying migrations. For an existing volume, add any missing `WORKFLOWS_DB_*`, `UPLOADS_DB_*`, and `RUNS_DB_*`
 settings to your current `envs/.env.db`. Set the same browser `APP_ORIGIN` in Auth, Workflows, Uploads, and Runs. Set
@@ -81,7 +81,8 @@ To disable either feature, set its flag to `false` and restart the corresponding
 
 Email verification applies to **all** accounts, including existing users and accounts created by
 `npm run provision:user`. There is no verification switch. `AUTH_SELF_REGISTRATION` only controls creation of
-new accounts. The upgrade revokes existing browser sessions once. It preserves users, profiles and workflows.
+new accounts. The first upgrade to mandatory verification (BE-14.8) revokes existing browser sessions once.
+The subsequent password reset upgrade (BE-14.9) preserves verified sessions, users, profiles and workflows.
 
 The migration sends no messages. Existing users request their first email through the resend endpoint.
 Before upgrading, check that each user, including each test account, has a reachable mailbox. Prepare the
@@ -96,23 +97,38 @@ Before upgrading, check that each user, including each test account, has a reach
   Auth alongside login and `POST /api/v1/auth/profile`. Serve `/verify-email` from the web app. Preserve the
   browser Origin and client IP. Keep internal Users endpoints private and disable logging of request bodies.
 
-Fresh Docker volumes install verification and profiles automatically. For an existing database, stop Auth
+Fresh Docker volumes install verification, profiles and password recovery automatically. For an existing database, stop Auth
 and Users before the upgrade. Run the following against the Users database, even if registration is closed.
 
 ```sh
-docker compose --env-file envs/.env.db exec -T postgres sh -c 'psql -X -v ON_ERROR_STOP=1 --single-transaction --username "$POSTGRES_USER" --dbname "$USERS_DB_DATABASE" --file /opt/visual-cloud/postgres/install-email-verification.sql'
+docker compose --env-file envs/.env.db exec -T postgres sh -c 'psql -X -v ON_ERROR_STOP=1 --single-transaction --username "$POSTGRES_USER" --dbname "$USERS_DB_DATABASE" --file /opt/visual-cloud/postgres/install-password-reset.sql'
 ```
 
-For managed PostgreSQL run [install-email-verification.sql](docker/postgres/install-email-verification.sql)
+For managed PostgreSQL run [install-password-reset.sql](docker/postgres/install-password-reset.sql)
 with `psql -X -v ON_ERROR_STOP=1 --single-transaction` as the Users database owner. Set `USERS_DB_USERNAME`
-to the Users role. Keep the adjacent SQL files together. The installer also refreshes the profile function.
-Repeating it preserves existing verification timestamps and profiles.
+to the Users role. Keep the adjacent SQL files together. The installer includes email verification, password reset
+and the versioned profile function. It replaces the old two-argument profile writer. Repeating the installer
+preserves verification timestamps, credential versions and profiles.
 
 Apply the Auth migrations before accepting traffic. For local Compose use `npm run migrate:auth`.
 For an existing managed Auth database, run the built `dist/apps/auth/tools/auth/migrate.js` with the Auth
-database environment. Deploy Users and Auth together. The internal registration and credential contracts
-have changed. Rolling back the code cannot restore revoked sessions. Do not reopen traffic on an older
-build that permits unverified sign-in.
+database environment. Deploy Users and Auth together. Internal profile calls now require the session's credential
+version. Do not reopen traffic on builds that omit mandatory verification or credential version checks.
+
+### Password recovery
+
+The [password reset flow](docs/api.md#password-recovery) shares the Auth SES sender and region. To pause new
+recovery messages set `AUTH_PASSWORD_RESET_EMAILS=false` in the Auth environment and restart Auth. The default
+is enabled. This setting leaves email verification and redemption of existing reset links available.
+
+Forward `GET /api/v1/auth/password-reset`, `POST /api/v1/auth/password-reset/request` and
+`POST /api/v1/auth/password-reset/confirm` to Auth. Serve the web app at `/reset-password`, including direct
+navigation from a mail client. Keep request bodies and URL fragments out of logs and analytics.
+
+Auth and Users start at credential version zero. Resetting the password, changing the address, deactivating an
+account or removing verification increments its version and invalidates outstanding reset links. Users checks
+the version on every session lookup and profile write. Auth removes older session rows after reset. A failed
+cleanup cannot authorize a stale session, even if a concurrent login inserted it after cleanup.
 
 ### Foreground with Nx
 
