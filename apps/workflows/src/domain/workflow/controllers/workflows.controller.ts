@@ -9,14 +9,16 @@ import { WebController } from '../../../../../../libs/shared/src/decorators/web-
 import { AuthClient } from '../../../../../../libs/shared/src/modules/auth-client/services/auth-client.service';
 import type { WorkflowsEnvironment } from '../../../configs/schema.config';
 import { WORKFLOWS_SETTINGS } from '../../../configs/schema.config';
-import { createWorkflowDTO, resourceId, saveWorkflowVersionDTO } from '../contracts/dto/workflow.dto';
+import { createWorkflowDTO, resourceId, saveWorkflowVersionDTO, workflowSort } from '../contracts/dto/workflow.dto';
 import type { SaveWorkflowInput } from '../contracts/inputs/save-workflow.input';
 import { operationsOpenApiSchema } from '../contracts/openapi/operations.openapi';
+import { workflowListOpenApiSchema } from '../contracts/openapi/workflow-list.openapi';
 import type { OwnerResourceParams } from '../contracts/params/workflow.params';
 import type {
   OperationRTO,
   SavedVersionRTO,
   SaveWorkflowRTO,
+  WorkflowCardRTO,
   WorkflowListItemRTO,
 } from '../contracts/rto/workflow.rto';
 import { mapGraphDTOToGraphInput } from '../helpers/map-graph-dto-to-graph-input.helper';
@@ -24,10 +26,12 @@ import {
   mapOperationToRTO,
   mapSavedVersionToRTO,
   mapSaveWorkflowResultToRTO,
+  mapWorkflowCardToRTO,
   mapWorkflowListItemToRTO,
 } from '../helpers/map-workflow-responses.helper';
 import { parseWorkflowDTO } from '../helpers/parse-workflow-dto.helper';
 import { toWorkflowHttpError } from '../helpers/to-workflow-http-error.helper';
+import { parseWorkflowListParams } from '../helpers/workflow-cursor.helper';
 import { WorkflowsService } from '../services/workflows.service';
 
 @ApiTags('Workflows')
@@ -54,14 +58,22 @@ export class WorkflowsController {
   }
 
   @Get('workflows')
+  @ApiQuery({
+    name: 'q',
+    required: false,
+    description: 'Case-insensitive title substring, trimmed, up to 120 characters',
+  })
+  @ApiQuery({ name: 'sort', required: false, enum: workflowSort.options, description: 'Defaults to created_desc' })
+  @ApiQuery({ name: 'cursor', required: false, description: 'Use next_cursor with the same q and sort' })
+  @ApiOkResponse({ schema: workflowListOpenApiSchema, description: 'Latest published summaries for the current owner' })
   @Header('Cache-Control', 'no-store')
   async listWorkflows(
     @Req() request: Request,
-    @Query('cursor') cursor: unknown,
-  ): Promise<{ items: WorkflowListItemRTO[]; next_cursor: string | null }> {
+    @Query() query: unknown,
+  ): Promise<{ items: WorkflowCardRTO[]; next_cursor: string | null }> {
     const ownerId = await this.ownerId(request);
-    const page = await this.workflows.list({ ownerId, beforeId: parseWorkflowDTO(resourceId.optional(), cursor) });
-    return { items: page.items.map(mapWorkflowListItemToRTO), next_cursor: page.nextCursor };
+    const page = await this.workflows.list(parseWorkflowListParams(ownerId, query));
+    return { items: page.items.map(mapWorkflowCardToRTO), next_cursor: page.nextCursor };
   }
 
   @Get('workflows/:id')

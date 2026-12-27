@@ -4,9 +4,10 @@ import type { SaveWorkflowInput } from '../contracts/inputs/save-workflow.input'
 import type { ListWorkflowsParams, OwnerResourceParams } from '../contracts/params/workflow.params';
 import type { SaveWorkflowResult } from '../contracts/results/save-workflow.result';
 import type { SavedWorkflowVersionResult } from '../contracts/results/saved-workflow-version.result';
-import type { OperationVersion, WorkflowListItem } from '../contracts/workflow.types';
+import type { OperationVersion, WorkflowCard, WorkflowListItem } from '../contracts/workflow.types';
 import { RequestKeyConflictError, VersionConflictError, WorkflowUnavailableError } from '../exceptions/workflow.error';
 import { validateGraph } from '../helpers/validate-graph.helper';
+import { workflowCursor } from '../helpers/workflow-cursor.helper';
 import { WorkflowsRepository } from '../repositories/workflows.repository';
 
 const pageSize = 50;
@@ -19,10 +20,11 @@ export class WorkflowsService {
     return this.workflows.listOperations(kind);
   }
 
-  async list(params: ListWorkflowsParams): Promise<{ items: WorkflowListItem[]; nextCursor: string | null }> {
+  async list(params: ListWorkflowsParams): Promise<{ items: WorkflowCard[]; nextCursor: string | null }> {
     const rows = await this.workflows.list(params, pageSize + 1);
     const items = rows.slice(0, pageSize);
-    return { items, nextCursor: rows.length > pageSize ? (items.at(-1)?.id ?? null) : null };
+    const last = items.at(-1);
+    return { items, nextCursor: rows.length > pageSize && last ? workflowCursor(params, last) : null };
   }
 
   async getWorkflow(params: OwnerResourceParams): Promise<WorkflowListItem> {

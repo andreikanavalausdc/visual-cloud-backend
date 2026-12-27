@@ -5,6 +5,7 @@ import type {
   SavedVersionRTO,
   SaveWorkflowRTO,
   VersionSummaryRTO,
+  WorkflowCardRTO,
   WorkflowGraphRTO,
   WorkflowListItemRTO,
   WorkflowRTO,
@@ -14,6 +15,7 @@ import type {
   OperationVersion,
   VersionSummary,
   Workflow,
+  WorkflowCard,
   WorkflowGraph,
   WorkflowListItem,
   WorkflowVersion,
@@ -74,6 +76,15 @@ export function mapWorkflowListItemToRTO(workflow: WorkflowListItem): WorkflowLi
   return {
     ...mapWorkflowToRTO(workflow),
     latest_version: workflow.latestVersion ? mapVersionSummaryToRTO(workflow.latestVersion) : null,
+  };
+}
+
+export function mapWorkflowCardToRTO(workflow: WorkflowCard): WorkflowCardRTO {
+  return {
+    ...mapWorkflowListItemToRTO(workflow),
+    input_kind: workflow.inputKind,
+    node_count: workflow.operationCodes.length,
+    operation_codes: workflow.operationCodes,
   };
 }
 

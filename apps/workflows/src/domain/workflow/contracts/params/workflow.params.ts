@@ -1,6 +1,13 @@
+import type { z } from 'zod';
+
+import type { workflowSort } from '../dto/workflow.dto';
+
 export interface ListWorkflowsParams {
   ownerId: string;
-  beforeId?: string;
+  q: string;
+  sort: z.infer<typeof workflowSort>;
+  legacy: boolean;
+  cursor?: { id: string; key?: string };
 }
 
 export interface OwnerResourceParams {

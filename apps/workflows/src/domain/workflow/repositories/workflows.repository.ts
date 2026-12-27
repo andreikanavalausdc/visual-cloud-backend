@@ -12,6 +12,7 @@ import type { SavedWorkflowVersionResult } from '../contracts/results/saved-work
 import type {
   OperationVersion,
   Workflow,
+  WorkflowCard,
   WorkflowGraph,
   WorkflowListItem,
   WorkflowVersion,
@@ -55,6 +56,14 @@ const listRow = workflowRow.extend({
   latest_id: z.uuid().nullable(),
   latest_version: z.int().positive().nullable(),
   latest_created_at: z.date().nullable(),
+});
+const cardRow = listRow.extend({ sort_key: z.string() });
+const stepRow = z.object({
+  workflow_version_id: z.uuid(),
+  id: z.uuid(),
+  source_node_id: z.uuid().nullable(),
+  code: z.string(),
+  input_kind: z.enum(['CSV', 'IMAGE']),
 });
 const saveRow = z.object({ workflow_version_id: z.uuid(), client_ids: z.array(z.string()) });
 
@@ -114,15 +123,84 @@ function mapListItem(row: z.infer<typeof listRow>): WorkflowListItem {
   };
 }
 
-const workflowListQuery = `
-  SELECT w.id, w.name, w.created_at, w.archived_at,
-         v.id AS latest_id, v.version AS latest_version, v.created_at AS latest_created_at
-  FROM app.workflows w
+const workflowColumns = `w.id, w.name, w.created_at, w.archived_at,
+  v.id AS latest_id, v.version AS latest_version, v.created_at AS latest_created_at`;
+const latestVersionJoin = `
   LEFT JOIN LATERAL (
     SELECT id, version, created_at FROM app.workflow_versions WHERE workflow_id = w.id AND published_at IS NOT NULL
     ORDER BY version DESC LIMIT 1
   ) v ON TRUE
 `;
+
+function workflowPageQuery(params: ListWorkflowsParams, limit: number): { sql: string; values: (string | number)[] } {
+  const { sort, q, ownerId, cursor } = params;
+  const ascending = sort.endsWith('_asc');
+  const direction = ascending ? 'ASC' : 'DESC';
+  const bySteps = sort.startsWith('steps');
+  const byName = sort.startsWith('name');
+  const name = 'LOWER(w.name COLLATE "pg_c_utf8")';
+  const key = bySteps ? 'steps.total' : byName ? name : 'w.created_at';
+  const order = `ORDER BY ${key} ${direction}, w.id ${direction}`;
+  const values: (string | number)[] = [ownerId, limit];
+  const bind = (value: string): string => '$' + values.push(value);
+  const search = q ? `AND STRPOS(${name}, LOWER(${bind(q)}::text COLLATE "pg_c_utf8")) > 0` : '';
+  let seek = '';
+  if (cursor) {
+    const id = bind(cursor.id);
+    if (cursor.key === undefined) {
+      seek = `AND (w.created_at, w.id) < (SELECT created_at, id FROM app.workflows WHERE owner_id = $1 AND id = ${id})`;
+    } else {
+      seek = `AND (${key}, w.id) ${ascending ? '>' : '<'} (${bind(cursor.key)}, ${id}::uuid)`;
+    }
+  }
+  const page = `WHERE w.owner_id = $1 ${search} ${seek} ${order} LIMIT $2`;
+
+  if (bySteps) {
+    return {
+      sql: `SELECT ${workflowColumns}, steps.total::text AS sort_key
+            FROM app.workflows w ${latestVersionJoin}
+            CROSS JOIN LATERAL (
+              SELECT COUNT(*)::int AS total FROM app.workflow_nodes WHERE workflow_version_id = v.id
+            ) steps
+            ${page}`,
+      values,
+    };
+  }
+  // Limit first, then resolve only the versions on this page. Preserve PostgreSQL microseconds in the seek key.
+  const textKey = byName ? name : `TO_CHAR(w.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`;
+  return {
+    sql: `SELECT ${workflowColumns}, ${textKey} AS sort_key
+          FROM (SELECT w.id, w.name, w.created_at, w.archived_at FROM app.workflows w ${page}) w
+          ${latestVersionJoin}
+          ${order}`,
+    values,
+  };
+}
+
+// Ordinal records the editor's array order. A published graph is one immutable chain.
+function mapCards(rows: z.infer<typeof cardRow>[], steps: z.infer<typeof stepRow>[]): WorkflowCard[] {
+  const chains = new Map<string, Map<string | null, z.infer<typeof stepRow>>>();
+  for (const step of steps) {
+    const chain = chains.get(step.workflow_version_id) ?? new Map<string | null, z.infer<typeof stepRow>>();
+    chain.set(step.source_node_id, step);
+    chains.set(step.workflow_version_id, chain);
+  }
+  return rows.map((row) => {
+    const item = { ...mapListItem(row), sortKey: row.sort_key };
+    if (!row.latest_id) return { ...item, inputKind: null, operationCodes: [] };
+    const chain = chains.get(row.latest_id);
+    const root = chain?.get(null);
+    if (!root || !chain) throw new Error('Published workflow has no root');
+    const operationCodes = [root.code];
+    let node = chain.get(root.id);
+    while (node && operationCodes.length < chain.size) {
+      operationCodes.push(node.code);
+      node = chain.get(node.id);
+    }
+    if (node || operationCodes.length !== chain.size) throw new Error('Invalid published workflow chain');
+    return { ...item, inputKind: root.input_kind, operationCodes };
+  });
+}
 
 async function findOperations(manager: EntityManager, ids: string[]): Promise<OperationVersion[]> {
   const rows: unknown = await manager.query(
@@ -344,25 +422,30 @@ export class WorkflowsRepository {
     return operationRow.array().parse(rows).map(mapOperation);
   }
 
-  async list(params: ListWorkflowsParams, limit: number): Promise<WorkflowListItem[]> {
-    const rows: unknown = await this.database.query(
-      workflowListQuery +
-        `
-      WHERE w.owner_id = $1 AND ($2::uuid IS NULL OR (w.created_at, w.id) < (
-        SELECT created_at, id FROM app.workflows WHERE owner_id = $1 AND id = $2
-      ))
-      ORDER BY w.created_at DESC, w.id DESC LIMIT $3
-    `,
-      [params.ownerId, params.beforeId ?? null, limit],
+  async list(params: ListWorkflowsParams, limit: number): Promise<WorkflowCard[]> {
+    const { sql, values } = workflowPageQuery(params, limit);
+    const rows: unknown = await this.database.query(sql, values);
+    const page = cardRow.array().parse(rows);
+    const versionIds = page.flatMap((row) => row.latest_id ?? []);
+    if (versionIds.length === 0) return mapCards(page, []);
+    // Only IDs selected above are eligible. Never read node parameters, titles or files for a listing.
+    const steps: unknown = await this.database.query(
+      `SELECT n.workflow_version_id, n.id, e.source_node_id, o.code, o.input_kind
+       FROM app.workflow_nodes n
+       JOIN app.operation_versions o ON o.id = n.operation_version_id
+       LEFT JOIN app.workflow_edges e ON e.workflow_version_id = n.workflow_version_id
+         AND e.target_node_id = n.id AND e.workflow_version_id = ANY($1::uuid[])
+       WHERE n.workflow_version_id = ANY($1::uuid[])`,
+      [versionIds],
     );
-    return listRow.array().parse(rows).map(mapListItem);
+    return mapCards(page, stepRow.array().parse(steps));
   }
 
   async findWorkflow(params: OwnerResourceParams): Promise<WorkflowListItem | null> {
-    const rows: unknown = await this.database.query(workflowListQuery + 'WHERE w.id = $1 AND w.owner_id = $2', [
-      params.id,
-      params.ownerId,
-    ]);
+    const rows: unknown = await this.database.query(
+      `SELECT ${workflowColumns} FROM app.workflows w ${latestVersionJoin} WHERE w.id = $1 AND w.owner_id = $2`,
+      [params.id, params.ownerId],
+    );
     const [row] = listRow.array().parse(rows);
     return row ? mapListItem(row) : null;
   }
