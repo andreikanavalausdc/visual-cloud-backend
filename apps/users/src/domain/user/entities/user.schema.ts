@@ -5,6 +5,7 @@ import type { AvatarColor } from '../../../../../../libs/shared/src/contracts/us
 export interface User {
   id: string;
   email: string;
+  emailVerifiedAt: Date | null;
   username: string;
   displayName: string | null;
   avatarColor: AvatarColor | null;
@@ -19,6 +20,7 @@ export const userSchema = new EntitySchema<User>({
   columns: {
     id: { type: 'uuid', primary: true, generated: 'uuid' },
     email: { type: 'text' },
+    emailVerifiedAt: { name: 'email_verified_at', type: 'timestamptz', nullable: true },
     username: { type: 'text' },
     displayName: { name: 'display_name', type: 'text', nullable: true },
     avatarColor: { name: 'avatar_color', type: 'text', nullable: true },

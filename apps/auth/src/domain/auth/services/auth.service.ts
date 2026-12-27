@@ -4,6 +4,7 @@ import { Injectable } from '@nestjs/common';
 
 import type { UserProfile, VerifyCredentialsInput } from '../../../../../../libs/shared/src/contracts/user-profile';
 import type { ProfileUpdate, RegistrationInput } from '../../../../../../libs/shared/src/contracts/users.contract';
+import { VerificationMailer } from '../../../modules/email/verification-mailer';
 import { UsersClient } from '../../../modules/users-client/services/users-client.service';
 import { SessionsRepository } from '../../session/repositories/sessions.repository';
 import { AuthError } from '../exceptions/auth.error';
@@ -19,17 +20,35 @@ export class AuthService {
   constructor(
     private readonly users: UsersClient,
     private readonly sessions: SessionsRepository,
+    private readonly mailer: VerificationMailer,
   ) {}
 
   async register(input: RegistrationInput): Promise<boolean> {
-    return (await this.users.register(input)) !== null;
+    const token = randomBytes(32).toString('base64url');
+    const user = await this.users.register({ ...input, token_hash: hashToken(token) });
+    if (!user) return false;
+    this.mailer.deliver(user.email, token);
+    return true;
+  }
+
+  async resendVerification(email: string): Promise<void> {
+    const token = randomBytes(32).toString('base64url');
+    if (await this.users.issueEmailVerification(email, hashToken(token))) {
+      this.mailer.deliver(email, token);
+    }
+  }
+
+  confirmEmail(token: string): Promise<boolean> {
+    return this.users.confirmEmail(hashToken(token));
   }
 
   async login(
     input: VerifyCredentialsInput,
     previous: string | undefined,
   ): Promise<{ user: UserProfile; token: string }> {
-    const user = await this.users.verifyCredentials(input);
+    const result = await this.users.verifyCredentials(input);
+    if (result.email_verified === false) throw new AuthError('EMAIL_VERIFICATION_REQUIRED');
+    const { user } = result;
     if (user === null) {
       throw new AuthError('INVALID_CREDENTIALS');
     }

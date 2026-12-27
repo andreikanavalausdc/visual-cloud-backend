@@ -270,19 +270,27 @@ await test(
     const USERS_INTERNAL_TOKEN = randomBytes(32).toString('base64url');
     const users = await provision(usersDatabase.usersDataSource, 0);
     await users.source.query(await readFile('docker/postgres/users.sql', 'utf8'));
+    await users.source.query(await readFile('docker/postgres/users-email-verification.sql', 'utf8'));
     await users.source.query(await readFile('docker/postgres/users-profile.sql', 'utf8'));
     const usersHttp = await usersApp.createUsersApp({ ...users.config, USERS_INTERNAL_TOKEN, APP_PORT: 3001 });
     apps.add(usersHttp);
     await usersHttp.listen(0, '127.0.0.1');
 
-    const auth = await provision(authDatabase.authDataSource);
-    const authHttp = await authApp.createAuthApp({
-      ...auth.config,
-      APP_ORIGIN,
-      USERS_ORIGIN: await usersHttp.getUrl(),
-      USERS_INTERNAL_TOKEN,
-      APP_PORT: 3000,
-    });
+    const auth = await provision(authDatabase.authDataSource, 2);
+    const authHttp = await authApp.createAuthApp(
+      {
+        ...auth.config,
+        APP_ORIGIN,
+        USERS_ORIGIN: await usersHttp.getUrl(),
+        USERS_INTERNAL_TOKEN,
+        AUTH_SES_REGION: 'us-east-1',
+        AUTH_SES_FROM: 'no-reply@example.test',
+        APP_PORT: 3000,
+      },
+      {
+        send: () => Promise.reject(new Error('Unexpected delivery')),
+      },
+    );
     apps.add(authHttp);
     await authHttp.listen(0, '127.0.0.1');
     const AUTH_ORIGIN = await authHttp.getUrl();
@@ -308,7 +316,7 @@ await test(
       const email = username + '@example.test';
       await users.source
         .getRepository(userEntity.userSchema)
-        .insert({ id, email, username, passwordHash, isActive: true });
+        .insert({ id, email, username, passwordHash, isActive: true, emailVerifiedAt: new Date() });
       return { id, email, cookie: await signIn(email) };
     }
 

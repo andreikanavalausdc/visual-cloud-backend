@@ -13,16 +13,18 @@ Uploads retains the file when metadata publication returns an uncertain result. 
 
 ## Auth API
 
-| Route                           | Expected behavior                                                                                                                        |
-| ------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
-| `GET /api/v1/auth/registration` | Returns `200` with `{enabled}` before sign-in.                                                                                           |
-| `POST /api/v1/auth/register`    | Accepts JSON `{email, username, password}`. Returns `204` on success.                                                                    |
-| `POST /api/v1/auth/login`       | Accepts JSON `{email, password}`. Returns `200` with `{user, capabilities}` and sets a session cookie. Invalid credentials return `401`. |
-| `GET /api/v1/auth/session`      | Returns `200` with `{user, capabilities}` for an active session or `401 AUTH_REQUIRED`.                                                  |
-| `POST /api/v1/auth/profile`     | Updates the current profile and returns `200` with the updated `{user, capabilities}`.                                                   |
-| `POST /api/v1/auth/logout`      | Revokes the session, clears the cookie, and returns `204`.                                                                               |
+| Route                                          | Expected behavior                                                                                                                                                |
+| ---------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /api/v1/auth/registration`                | Returns `200` with `{enabled}` before sign-in.                                                                                                                   |
+| `POST /api/v1/auth/register`                   | Accepts JSON `{email, username, password}`. Returns `204` and starts email verification.                                                                         |
+| `POST /api/v1/auth/email-verification/resend`  | Accepts `{email}`. Returns a neutral `204`.                                                                                                                      |
+| `POST /api/v1/auth/email-verification/confirm` | Accepts `{token}`. Returns `204` on success or `410` for an unusable link.                                                                                       |
+| `POST /api/v1/auth/login`                      | Accepts `{email, password}`. Returns `200` with `{user, capabilities}` and a session cookie, `401` for invalid credentials or `403` if verification is required. |
+| `GET /api/v1/auth/session`                     | Returns `200` with `{user, capabilities}` for an active session or `401 AUTH_REQUIRED`.                                                                          |
+| `POST /api/v1/auth/profile`                    | Updates the current profile and returns `200` with the updated `{user, capabilities}`.                                                                           |
+| `POST /api/v1/auth/logout`                     | Revokes the session, clears the cookie, and returns `204`.                                                                                                       |
 
-Registration, login, profile changes and logout require an `Origin` header equal to `APP_ORIGIN`. Browser requests include credentials. The cookie
+All Auth POST requests require an `Origin` header equal to `APP_ORIGIN`. Browser requests include credentials. The cookie
 lasts eight hours. With an HTTPS origin, Auth sets a `Secure`, host-only `__Host-vcp_session` cookie. HTTP is available
 for loopback development.
 
@@ -53,14 +55,14 @@ without changing the token or its expiry. Other devices receive the updated valu
 or login. A missing, expired, revoked or inactive session returns 401. A missing or mismatched Origin returns 403.
 An empty object, extra keys (including identity or password fields), invalid names and unknown colors return 400.
 
-The [Users schema upgrade](../README.md#upgrading-the-users-schema-for-profiles) is required.
+The [Users schema upgrade](../README.md#mandatory-email-verification-and-profiles) is required.
 Only Auth calls the token-protected `POST /internal/v1/users/{id}/profile` endpoint.
 
 ### Self-registration
 
 [Enable registration](../README.md#optional-registration-and-adaptive-csv-forecasts) before exposing the form.
 Use the public registration flag on the sign-in page. Login and session responses also expose
-`capabilities.registration`. After a successful registration, sign in with the new credentials to obtain a session.
+`capabilities.registration`. After a successful registration, show the email verification screen.
 Confirm the password in the browser and submit only the three fields listed above.
 
 Auth trims and lowercases email and username. The normalized username is 3–32 characters, starts with an ASCII
@@ -76,6 +78,36 @@ Forward both public routes to Auth, preserving the browser Origin. Auth trusts a
 information. The proxy should supply the client address in `X-Forwarded-For`. Keep the token-protected
 `POST /internal/v1/users/register` route private. Users hashes the password and calls `app.register_account`.
 The Users role has no direct insert permission on `app.users`.
+
+### Email verification
+
+Every account must verify its current email address. Both verification endpoints work without a session,
+including when registration is closed. Neither registration nor confirmation signs the user in.
+
+1. After registration or `403 EMAIL_VERIFICATION_REQUIRED` on login, show the inbox prompt and a resend action.
+   Existing and provisioned users can request their first message there. Only registration sends one automatically.
+   The login error is specific to a correct password on an active account. Unknown accounts, disabled accounts
+   and wrong passwords all return `401 INVALID_CREDENTIALS`.
+2. Send `{email}` to the resend endpoint. Use the same neutral message for every `204`. Unknown, inactive,
+   verified and recently contacted accounts cause no delivery. Only the latest link can be used. The database
+   enforces 60 seconds between issues per account across service instances. SES delivery is asynchronous.
+   A `204` does not guarantee delivery. If delivery fails, request another email after the cooldown.
+3. Serve the web page at `/verify-email` on `APP_ORIGIN`. Read `token` from the URL fragment into memory and
+   immediately remove the fragment with `history.replaceState`. Do not persist or log the token or forward
+   it to analytics. Only after the user explicitly confirms, POST `{token}` as JSON. A GET never verifies an address.
+4. On `204`, offer sign-in. On `410 EMAIL_VERIFICATION_INVALID`, offer resend. This response covers unknown,
+   expired, replaced, consumed and invalidated tokens. Links expire 24 hours after issue. An email change clears
+   verification and removes any pending token.
+
+The only accepted token format is 43 URL-safe base64 characters without padding. A malformed body or extra key
+returns `400 INVALID_REQUEST`. An incorrect or missing Origin returns `403 ORIGIN_FORBIDDEN`.
+Each endpoint has its own limit of five valid attempts per client IP and 20 total per Auth process in 60 seconds.
+On `429 EMAIL_VERIFICATION_RATE_LIMITED`, respect `Retry-After` in seconds.
+
+Auth generates 32 random bytes. Users receives only the SHA-256 digest in `token_hash` and creates the account
+and first digest in one transaction. The internal `POST /internal/v1/users/email-verification/issue` and
+`POST /internal/v1/users/email-verification/confirm` routes require the Users bearer token. Confirmation
+atomically consumes the digest and sets `email_verified_at`. Only a verified account can read or edit its profile.
 
 ## Workflows API
 

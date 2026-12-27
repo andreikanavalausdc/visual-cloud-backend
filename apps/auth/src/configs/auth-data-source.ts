@@ -3,6 +3,7 @@ import { DataSource } from 'typeorm';
 import type { DatabaseEnvironment } from '../../../../libs/shared/src/configs/database.config';
 import { databaseOptions } from '../../../../libs/shared/src/configs/database.config';
 import { CreateSessions1796515200000 } from '../database/migrations/1796515200000-create-sessions';
+import { RevokeLegacySessions1796515200014 } from '../database/migrations/1796515200014-revoke-legacy-sessions';
 import { sessionSchema } from '../domain/session/entities/session.schema';
 
 export function authDataSource(settings: DatabaseEnvironment): DataSource {
@@ -11,7 +12,7 @@ export function authDataSource(settings: DatabaseEnvironment): DataSource {
     ...databaseOptions(settings),
     schema: 'public',
     entities: [sessionSchema],
-    migrations: [CreateSessions1796515200000],
+    migrations: [CreateSessions1796515200000, RevokeLegacySessions1796515200014],
     migrationsTableName: 'auth_migrations',
     synchronize: false,
     installExtensions: false,

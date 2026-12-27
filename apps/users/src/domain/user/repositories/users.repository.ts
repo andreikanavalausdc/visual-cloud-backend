@@ -1,10 +1,10 @@
 import { Injectable } from '@nestjs/common';
-import { DataSource } from 'typeorm';
+import { DataSource, IsNull, Not } from 'typeorm';
 import { z } from 'zod';
 
 import type { UserProfile } from '../../../../../../libs/shared/src/contracts/user-profile';
 import type { ProfileUpdate } from '../../../../../../libs/shared/src/contracts/users.contract';
-import { publicUserSchema } from '../../../../../../libs/shared/src/contracts/users.contract';
+import { publicUserSchema, verificationResultSchema } from '../../../../../../libs/shared/src/contracts/users.contract';
 import type { User } from '../entities/user.schema';
 import { userSchema } from '../entities/user.schema';
 
@@ -15,13 +15,34 @@ export class UsersRepository {
   async registerAccount(
     profile: Pick<UserProfile, 'email' | 'username'>,
     passwordHash: string,
+    digest: string,
   ): Promise<UserProfile | null> {
-    const created: unknown = await this.source.query('SELECT * FROM app.register_account($1, $2, $3)', [
-      profile.email,
-      profile.username,
-      passwordHash,
+    return this.source.transaction(async (manager) => {
+      const created: unknown = await manager.query('SELECT * FROM app.register_account($1, $2, $3)', [
+        profile.email,
+        profile.username,
+        passwordHash,
+      ]);
+      const account = z.array(publicUserSchema).parse(created)[0];
+      if (!account) return null;
+      if (!(await this.issueEmailVerification(account.email, digest, manager))) {
+        throw new Error('Could not initialize email verification');
+      }
+      return account;
+    });
+  }
+
+  async issueEmailVerification(email: string, digest: string, manager = this.source.manager): Promise<boolean> {
+    const rows: unknown = await manager.query('SELECT app.issue_email_verification($1, $2) AS success', [
+      email,
+      digest,
     ]);
-    return z.array(publicUserSchema).parse(created)[0] ?? null;
+    return z.tuple([verificationResultSchema]).parse(rows)[0].success;
+  }
+
+  async confirmEmail(digest: string): Promise<boolean> {
+    const rows: unknown = await this.source.query('SELECT app.confirm_email($1) AS success', [digest]);
+    return z.tuple([verificationResultSchema]).parse(rows)[0].success;
   }
 
   async updateProfile(id: string, changes: ProfileUpdate): Promise<UserProfile | null> {
@@ -42,6 +63,6 @@ export class UsersRepository {
   }
 
   findActive(id: string): Promise<User | null> {
-    return this.source.getRepository(userSchema).findOneBy({ id, isActive: true });
+    return this.source.getRepository(userSchema).findOneBy({ id, isActive: true, emailVerifiedAt: Not(IsNull()) });
   }
 }

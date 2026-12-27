@@ -5,12 +5,14 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 
+import type { SendEmailCommand } from '@aws-sdk/client-sesv2';
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import { DataSource } from 'typeorm';
 import { z } from 'zod';
 
 import authAppModule from '../apps/auth/src/app.module.js';
 import authDatabase from '../apps/auth/src/configs/auth-data-source.js';
+import authConfig from '../apps/auth/src/configs/schema.config.js';
 import registrationRateLimit from '../apps/auth/src/domain/auth/helpers/registration-rate-limit.js';
 import authSession from '../apps/auth/src/domain/session/entities/session.schema.js';
 import usersAppModule from '../apps/users/src/app.module.js';
@@ -18,6 +20,7 @@ import usersDatabase from '../apps/users/src/configs/users-data-source.js';
 import account from '../apps/users/src/domain/user/entities/user.schema.js';
 import accountPassword from '../apps/users/src/modules/password-hashing/password.js';
 import databaseConfig from '../libs/shared/src/configs/database.config.js';
+import { takeVerification, verifyEmail } from './email-verification.cases.mjs';
 import { verifyProfile } from './profile.cases.mjs';
 import { registerWorkflowCases } from './workflows.cases.mjs';
 
@@ -137,6 +140,26 @@ await test('BE-03 Users and Auth over HTTP with isolated PostgreSQL databases', 
     publicProfile.username,
     passwordHash,
   ]);
+  await t.test('BE-14.8 keeps legacy users unverified and restricts token access', async () => {
+    const sql = await readFile('docker/postgres/users-email-verification.sql', 'utf8');
+    await usersAdmin.query(sql);
+    await usersAdmin.query(
+      'GRANT EXECUTE ON FUNCTION app.issue_email_verification(text,text), app.confirm_email(text) TO ' +
+        usersRole.username,
+    );
+    await usersAdmin.query(sql);
+    const privileges: unknown = await usersAdmin.query(
+      `SELECT has_table_privilege($1, 'app.email_verifications', 'SELECT,INSERT,UPDATE,DELETE') AS direct,
+              has_function_privilege($1, 'app.issue_email_verification(text,text)', 'EXECUTE') AS issue,
+              has_function_privilege($2, 'app.issue_email_verification(text,text)', 'EXECUTE') AS other_issue,
+              has_function_privilege($1, 'app.confirm_email(text)', 'EXECUTE') AS confirm,
+              has_function_privilege($2, 'app.confirm_email(text)', 'EXECUTE') AS other_confirm`,
+      [usersRole.username, authRole.username],
+    );
+    assert.deepEqual(privileges, [
+      { direct: false, issue: true, other_issue: false, confirm: true, other_confirm: false },
+    ]);
+  });
   await t.test('BE-14.5 upgrades existing accounts without direct writes or public profile grants', async () => {
     const sql = await readFile('docker/postgres/users-profile.sql', 'utf8');
     await usersAdmin.query(sql);
@@ -153,21 +176,39 @@ await test('BE-03 Users and Auth over HTTP with isolated PostgreSQL databases', 
     assert.deepEqual(await profiles.findOneByOrFail({ id: publicProfile.id }), {
       ...publicProfile,
       isActive: true,
+      emailVerifiedAt: null,
       displayName: null,
       avatarColor: null,
     });
-    for (const invalid of [{ avatar_color: 'yellow' }, { display_name: 'a\nb' }, { display_name: '😀'.repeat(21) }]) {
-      await assert.rejects(usersAdmin.query('SELECT * FROM app.update_profile($1,$2)', [publicProfile.id, invalid]), {
-        code: '23514',
-      });
-    }
+    assert.deepEqual(
+      await usersAdmin.query('SELECT * FROM app.update_profile($1,$2)', [
+        publicProfile.id,
+        { display_name: 'Pending' },
+      ]),
+      [],
+    );
   });
 
   const authData = await authDatabase.authDataSource(authDatabaseSettings).initialize();
   connections.push(authData);
+  const [initial] = authData.migrations;
+  assert.ok(initial);
+  const legacy = new DataSource({ ...authData.options, migrations: [initial.constructor] });
+  await legacy.initialize();
+  try {
+    assert.equal((await legacy.runMigrations()).length, 1);
+    await legacy.getRepository(authSession.sessionSchema).insert({
+      tokenHash: randomBytes(32).toString('hex'),
+      userId: publicProfile.id,
+      expiresAt: new Date(Date.now() + 60_000),
+    });
+  } finally {
+    await legacy.destroy();
+  }
   assert.equal((await authData.runMigrations()).length, 1);
   assert.equal((await authData.runMigrations()).length, 0);
   const sessions = authData.getRepository(authSession.sessionSchema);
+  assert.equal(await sessions.count(), 0);
   const internalToken = randomBytes(32).toString('base64url');
   const usersApp = await usersAppModule.createUsersApp({
     ...usersSettings,
@@ -181,10 +222,32 @@ await test('BE-03 Users and Auth over HTTP with isolated PostgreSQL databases', 
     ...authDatabaseSettings,
     APP_ORIGIN: browserOrigin,
     USERS_ORIGIN: usersOrigin,
+    AUTH_SES_REGION: 'us-east-1',
+    AUTH_SES_FROM: 'no-reply@example.test',
     USERS_INTERNAL_TOKEN: internalToken,
     APP_PORT: 3000,
   };
-  let authApp = await authAppModule.createAuthApp(authSettings);
+  await t.test('BE-14.8 requires a sender and region even with registration disabled', () => {
+    assert.ok(authConfig.authEnvironment.safeParse(authSettings).success);
+    for (const invalid of [
+      { AUTH_SES_FROM: undefined },
+      { AUTH_SES_FROM: 'bad' },
+      { AUTH_SES_REGION: undefined },
+      { AUTH_SES_REGION: 'bad' },
+    ]) {
+      assert.equal(authConfig.authEnvironment.safeParse({ ...authSettings, ...invalid }).success, false);
+    }
+  });
+  const messages: SendEmailCommand[] = [];
+  let failDelivery = false;
+  const transport = {
+    send: (command: SendEmailCommand) => {
+      if (failDelivery) return Promise.reject(new Error('Simulated provider failure with sensitive detail'));
+      messages.push(command);
+      return Promise.resolve();
+    },
+  };
+  let authApp = await authAppModule.createAuthApp(authSettings, transport);
   apps.add(authApp);
   await authApp.listen(0, '127.0.0.1');
   let authOrigin = await authApp.getUrl();
@@ -213,6 +276,8 @@ await test('BE-03 Users and Auth over HTTP with isolated PostgreSQL databases', 
 
     const auth = specification.parse(await (await fetch(authOrigin + '/swagger/json')).json());
     assert.deepEqual(Object.keys(auth.paths).sort(), [
+      '/api/v1/auth/email-verification/confirm',
+      '/api/v1/auth/email-verification/resend',
       '/api/v1/auth/login',
       '/api/v1/auth/logout',
       '/api/v1/auth/profile',
@@ -221,6 +286,15 @@ await test('BE-03 Users and Auth over HTTP with isolated PostgreSQL databases', 
       '/api/v1/auth/session',
     ]);
     assert.ok(auth.paths['/api/v1/auth/registration']?.get?.responses['200']);
+    for (const action of ['confirm', 'resend']) {
+      const responses = auth.paths['/api/v1/auth/email-verification/' + action]?.post?.responses;
+      for (const status of [204, 400, 403, 413, 429, 503]) assert.ok(responses?.[status]);
+      assert.equal(Boolean(responses?.['410']), action === 'confirm');
+      assert.ok(z.object({ headers: z.object({ 'Retry-After': z.object({}) }) }).safeParse(responses?.['429']).success);
+    }
+    assert.ok(
+      JSON.stringify(auth.paths['/api/v1/auth/login']?.post?.responses['403']).includes('EMAIL_VERIFICATION_REQUIRED'),
+    );
     const signup = auth.paths['/api/v1/auth/register']?.post?.responses;
     for (const status of [204, 400, 403, 404, 409, 429]) assert.ok(signup?.[status]);
     assert.ok(z.object({ headers: z.object({ 'Retry-After': z.object({}) }) }).safeParse(signup?.['429']).success);
@@ -241,6 +315,8 @@ await test('BE-03 Users and Auth over HTTP with isolated PostgreSQL databases', 
     assert.ok(!usersJson.includes(internalToken));
     const users = specification.parse(JSON.parse(usersJson));
     assert.deepEqual(Object.keys(users.paths).sort(), [
+      '/internal/v1/users/email-verification/confirm',
+      '/internal/v1/users/email-verification/issue',
       '/internal/v1/users/register',
       '/internal/v1/users/verify-credentials',
       '/internal/v1/users/{id}',
@@ -290,6 +366,17 @@ await test('BE-03 Users and Auth over HTTP with isolated PostgreSQL databases', 
     assert.equal(await sessions.count(), 0);
   });
 
+  await verifyEmail(t, {
+    usersAdmin,
+    authOrigin,
+    usersOrigin,
+    browserOrigin,
+    messages,
+    credentials,
+    userId: publicProfile.id,
+    internalToken,
+  });
+  assert.equal(await sessions.count(), 0);
   let cookie = '';
   await t.test('prepared account signs in and only the token hash is stored', async () => {
     const response = await authFetch('login', jsonBody({ ...credentials, email: ' BE03@example.test ' }));
@@ -316,7 +403,7 @@ await test('BE-03 Users and Auth over HTTP with isolated PostgreSQL databases', 
   await t.test('a session survives an Auth restart and logout rejects replay of its cookie', async () => {
     await authApp.close();
     apps.delete(authApp);
-    authApp = await authAppModule.createAuthApp(authSettings);
+    authApp = await authAppModule.createAuthApp(authSettings, transport);
     apps.add(authApp);
     await authApp.listen(0, '127.0.0.1');
     authOrigin = await authApp.getUrl();
@@ -382,7 +469,7 @@ await test('BE-03 Users and Auth over HTTP with isolated PostgreSQL databases', 
 
   await authApp.close();
   apps.delete(authApp);
-  authApp = await authAppModule.createAuthApp({ ...authSettings, AUTH_SELF_REGISTRATION: 'true' });
+  authApp = await authAppModule.createAuthApp({ ...authSettings, AUTH_SELF_REGISTRATION: 'true' }, transport);
   apps.add(authApp);
   await authApp.listen(0, '127.0.0.1');
   authOrigin = await authApp.getUrl();
@@ -455,7 +542,45 @@ await test('BE-03 Users and Auth over HTTP with isolated PostgreSQL databases', 
     },
   );
 
+  await t.test(
+    'BE-14.8 registration sends one message, requires confirmation, and never starts a session automatically',
+    async () => {
+      const token = takeVerification(messages, signup.email, browserOrigin);
+      const pending = await authFetch('login', jsonBody({ email: signup.email, password: signup.password }));
+      assert.equal(pending.headers.get('set-cookie'), null);
+      assert.equal(await errorCode(pending, 403), 'EMAIL_VERIFICATION_REQUIRED');
+      const confirm = await authFetch('email-verification/confirm', jsonBody({ token }));
+      assert.equal(confirm.status, 204);
+      assert.equal(confirm.headers.get('set-cookie'), null);
+      assert.equal(await sessions.count(), 0);
+      for (const email of [signup.email, publicProfile.email]) {
+        const response = await authFetch('email-verification/resend', jsonBody({ email }));
+        assert.equal(response.status, 204);
+        assert.equal(await response.text(), '');
+      }
+      assert.equal(messages.length, 0);
+    },
+  );
   await profiles.update({ id: publicProfile.id }, { isActive: true });
+  await t.test('BE-14.8 registration rolls back when the first token cannot be issued', async () => {
+    const newUser = { ...signup, email: 'rollback@example.test', username: 'rollback' };
+    const digest = randomBytes(32).toString('hex');
+    await usersAdmin.query(
+      'INSERT INTO app.email_verifications(user_id,email,token_hash,issued_at,expires_at) VALUES ($1,$2,$3,now(),now())',
+      [publicProfile.id, publicProfile.email, digest],
+    );
+    try {
+      const request = jsonBody({ ...newUser, token_hash: digest });
+      const response = await fetch(usersOrigin + '/internal/v1/users/register', {
+        ...request,
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + internalToken },
+      });
+      assert.equal(await errorCode(response, 500), 'INTERNAL_ERROR');
+      assert.equal(await profiles.countBy({ email: newUser.email }), 0);
+    } finally {
+      await usersAdmin.query('DELETE FROM app.email_verifications WHERE user_id=$1', [publicProfile.id]);
+    }
+  });
   await verifyProfile(t, {
     authOrigin,
     usersOrigin,
@@ -504,4 +629,56 @@ await test('BE-03 Users and Auth over HTTP with isolated PostgreSQL databases', 
       },
     });
   });
+
+  await t.test(
+    'BE-14.8 an email change revokes verification, provider failure stays private and resend recovers',
+    async (context) => {
+      const first = 'first-change@example.test';
+      const second = 'second-change@example.test';
+      const id = publicProfile.id;
+      const oldSession = sessionCookie(await authFetch('login', jsonBody(credentials)));
+      const otherSession = sessionCookie(await authFetch('login', jsonBody(credentials)));
+      await profiles.update({ id }, { email: first });
+      assert.equal((await profiles.findOneByOrFail({ id })).emailVerifiedAt, null);
+      assert.equal(
+        await errorCode(await authFetch('session', { headers: { Cookie: oldSession } }), 401),
+        'AUTH_REQUIRED',
+      );
+      const edit = await authFetch('profile', {
+        ...jsonBody({ display_name: 'Not allowed' }),
+        headers: { Origin: browserOrigin, Cookie: otherSession, 'Content-Type': 'application/json' },
+      });
+      assert.equal(await errorCode(edit, 401), 'AUTH_REQUIRED');
+      const resend = (email: string) => authFetch('email-verification/resend', jsonBody({ email }));
+      const confirm = (token: string) => authFetch('email-verification/confirm', jsonBody({ token }));
+      const logs: string[] = [];
+      const log = context.mock.method(console, 'error', (...values: unknown[]) => {
+        logs.push(values.map(String).join(' '));
+      });
+      failDelivery = true;
+      try {
+        const response = await resend(first);
+        assert.equal(response.status, 204);
+        assert.equal(await response.text(), '');
+        assert.equal(messages.length, 0);
+        assert.ok(logs.length === 1 && logs[0] === 'Auth: verification email delivery failed');
+      } finally {
+        failDelivery = false;
+        log.mock.restore();
+      }
+      await usersAdmin.query(
+        "UPDATE app.email_verifications SET issued_at=issued_at-interval '61 seconds' WHERE user_id=$1",
+        [id],
+      );
+      assert.equal((await resend(first)).status, 204);
+      const token = takeVerification(messages, first, browserOrigin);
+      await profiles.update({ id }, { isActive: false });
+      assert.equal(await errorCode(await confirm(token), 410), 'EMAIL_VERIFICATION_INVALID');
+      await profiles.update({ id }, { email: second, isActive: true });
+      assert.equal(await errorCode(await confirm(token), 410), 'EMAIL_VERIFICATION_INVALID');
+      assert.equal((await resend(second)).status, 204);
+      assert.equal((await confirm(takeVerification(messages, second, browserOrigin))).status, 204);
+      assert.ok((await profiles.findOneByOrFail({ id })).emailVerifiedAt);
+    },
+  );
 });

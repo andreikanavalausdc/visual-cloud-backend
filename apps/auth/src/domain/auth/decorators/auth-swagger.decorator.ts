@@ -10,9 +10,11 @@ import {
 
 import { ApiHttpError } from '../../../../../../libs/bootstrap/src/swagger';
 import {
+  confirmEmailOpenApiSchema,
   credentialsOpenApiSchema,
   profileUpdateOpenApiSchema,
   registrationOpenApiSchema,
+  resendVerificationOpenApiSchema,
 } from '../../../../../../libs/shared/src/contracts/users.openapi';
 import { sessionOpenApiSchema } from '../contracts/openapi/session.openapi';
 
@@ -40,7 +42,7 @@ export function ApiAuthRegister(): MethodDecorator {
     ApiHttpError('RESOURCE_UNAVAILABLE'),
     ApiHttpError('ORIGIN_FORBIDDEN'),
     ApiHttpError('INVALID_REQUEST'),
-    ApiNoContentResponse({ description: 'Account created. Sign in separately to start a session.' }),
+    ApiNoContentResponse({ description: 'Account created. Verify the email address before signing in.' }),
     ApiBody({ schema: registrationOpenApiSchema }),
     ApiOperation({
       summary: 'Register a new account',
@@ -49,11 +51,35 @@ export function ApiAuthRegister(): MethodDecorator {
   );
 }
 
+export function ApiAuthEmailVerification(action: 'resend' | 'confirm'): MethodDecorator {
+  const confirm = action === 'confirm';
+  return applyDecorators(
+    ApiHttpError('SERVICE_UNAVAILABLE'),
+    ApiHttpError('EMAIL_VERIFICATION_RATE_LIMITED'),
+    ApiHttpError('REQUEST_TOO_LARGE'),
+    ApiHttpError('ORIGIN_FORBIDDEN'),
+    ApiHttpError('INVALID_REQUEST'),
+    ...(confirm ? [ApiHttpError('EMAIL_VERIFICATION_INVALID')] : []),
+    ApiNoContentResponse({
+      description: confirm
+        ? 'Email verified. Sign in separately to start a session.'
+        : 'Request accepted. The response is the same for unknown, disabled and verified accounts and during the 60-second resend cooldown.',
+    }),
+    ApiBody({ schema: confirm ? confirmEmailOpenApiSchema : resendVerificationOpenApiSchema }),
+    ApiOperation({
+      summary: confirm ? 'Confirm an email address' : 'Request a new verification email',
+      description: confirm
+        ? 'Requires the matching browser Origin. The 43-character URL-safe token is single-use and expires after 24 hours.'
+        : 'Requires the matching browser Origin. Issuing a new verification link replaces the previous one.',
+    }),
+  );
+}
+
 export function ApiAuthLogin(): MethodDecorator {
   return applyDecorators(
     ApiHttpError('SERVICE_UNAVAILABLE'),
     ApiHttpError('REQUEST_TOO_LARGE'),
-    ApiHttpError('ORIGIN_FORBIDDEN'),
+    ApiHttpError('ORIGIN_FORBIDDEN', 'EMAIL_VERIFICATION_REQUIRED'),
     ApiHttpError('INVALID_CREDENTIALS'),
     ApiHttpError('INVALID_REQUEST'),
     ApiOkResponse({
@@ -69,7 +95,8 @@ export function ApiAuthLogin(): MethodDecorator {
     ApiBody({ schema: credentialsOpenApiSchema }),
     ApiOperation({
       summary: 'Sign in',
-      description: 'Requires the Origin header to match APP_ORIGIN. The browser sends the header automatically.',
+      description:
+        'Requires the Origin header to match APP_ORIGIN. A correct password for an unverified account returns 403 EMAIL_VERIFICATION_REQUIRED without creating a session.',
     }),
   );
 }
