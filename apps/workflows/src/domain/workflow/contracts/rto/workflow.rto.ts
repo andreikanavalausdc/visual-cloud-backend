@@ -41,7 +41,13 @@ export interface WorkflowGraphRTO {
   edges: { source_node_id: string; target_node_id: string }[];
 }
 
+export interface WorkflowPinRTO {
+  id: string;
+  is_pinned: boolean;
+}
+
 export interface WorkflowListItemRTO extends WorkflowRTO {
+  is_pinned: boolean;
   latest_version: VersionSummaryRTO | null;
 }
 

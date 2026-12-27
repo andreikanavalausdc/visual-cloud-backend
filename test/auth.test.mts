@@ -438,10 +438,11 @@ await test('BE-03 Users and Auth over HTTP with isolated PostgreSQL databases', 
       },
       cookie: owner,
       otherCookie: other,
-      logout: async () => {
+      signIn: async () => sessionCookie(await authFetch('login', jsonBody(credentials))),
+      logout: async (session = owner) => {
         const response = await authFetch('logout', {
           method: 'POST',
-          headers: { Origin: browserOrigin, Cookie: owner },
+          headers: { Origin: browserOrigin, Cookie: session },
         });
         assert.equal(response.status, 204);
       },

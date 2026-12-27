@@ -53,6 +53,7 @@ const operationRow = z.object({
   description: z.string(),
 });
 const listRow = workflowRow.extend({
+  is_pinned: z.boolean(),
   latest_id: z.uuid().nullable(),
   latest_version: z.int().positive().nullable(),
   latest_created_at: z.date().nullable(),
@@ -116,6 +117,7 @@ function mapOperation(row: z.infer<typeof operationRow>): OperationVersion {
 function mapListItem(row: z.infer<typeof listRow>): WorkflowListItem {
   return {
     ...mapWorkflow(row),
+    isPinned: row.is_pinned,
     latestVersion:
       row.latest_id === null || row.latest_version === null || row.latest_created_at === null
         ? null
@@ -123,7 +125,7 @@ function mapListItem(row: z.infer<typeof listRow>): WorkflowListItem {
   };
 }
 
-const workflowColumns = `w.id, w.name, w.created_at, w.archived_at,
+const workflowColumns = `w.id, w.name, w.created_at, w.archived_at, w.is_pinned,
   v.id AS latest_id, v.version AS latest_version, v.created_at AS latest_created_at`;
 const latestVersionJoin = `
   LEFT JOIN LATERAL (
@@ -153,7 +155,8 @@ function workflowPageQuery(params: ListWorkflowsParams, limit: number): { sql: s
       seek = `AND (${key}, w.id) ${ascending ? '>' : '<'} (${bind(cursor.key)}, ${id}::uuid)`;
     }
   }
-  const page = `WHERE w.owner_id = $1 ${search} ${seek} ${order} LIMIT $2`;
+  const pins = params.pinnedOnly ? 'AND w.is_pinned' : '';
+  const page = `WHERE w.owner_id = $1 AND w.archived_at IS NULL ${pins} ${search} ${seek} ${order} LIMIT $2`;
 
   if (bySteps) {
     return {
@@ -170,7 +173,7 @@ function workflowPageQuery(params: ListWorkflowsParams, limit: number): { sql: s
   const textKey = byName ? name : `TO_CHAR(w.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`;
   return {
     sql: `SELECT ${workflowColumns}, ${textKey} AS sort_key
-          FROM (SELECT w.id, w.name, w.created_at, w.archived_at FROM app.workflows w ${page}) w
+          FROM (SELECT w.id, w.name, w.created_at, w.archived_at, w.is_pinned FROM app.workflows w ${page}) w
           ${latestVersionJoin}
           ${order}`,
     values,
@@ -439,6 +442,20 @@ export class WorkflowsRepository {
       [versionIds],
     );
     return mapCards(page, stepRow.array().parse(steps));
+  }
+
+  async setPin(params: OwnerResourceParams, isPinned: boolean): Promise<boolean | null> {
+    // Check ownership and archive status in the same statement that sets the requested state.
+    const rows: unknown = await this.database.query(
+      `WITH updated AS (
+         UPDATE app.workflows SET is_pinned = $3
+         WHERE id = $1 AND owner_id = $2 AND archived_at IS NULL
+         RETURNING is_pinned
+       ) SELECT is_pinned FROM updated`,
+      [params.id, params.ownerId, isPinned],
+    );
+    const [row] = z.object({ is_pinned: z.boolean() }).array().parse(rows);
+    return row?.is_pinned ?? null;
   }
 
   async findWorkflow(params: OwnerResourceParams): Promise<WorkflowListItem | null> {

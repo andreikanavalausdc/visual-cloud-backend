@@ -315,7 +315,7 @@ await test(
     const { id: ownerId, cookie } = owner;
     const { cookie: otherCookie } = await createAccount('other-owner');
 
-    const workflows = await provision(workflowsDatabase.workflowsDataSource, 2);
+    const workflows = await provision(workflowsDatabase.workflowsDataSource, 3);
     const workflowsHttp = await workflowsApp.createWorkflowsApp({
       ...workflows.config,
       AUTH_ORIGIN,

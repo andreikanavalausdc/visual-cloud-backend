@@ -1,18 +1,39 @@
-import { Body, Get, Header, Inject, Param, Post, Query, Req } from '@nestjs/common';
-import { ApiCookieAuth, ApiOkResponse, ApiQuery, ApiTags } from '@nestjs/swagger';
+import { Body, Get, Header, HttpCode, Inject, Param, Post, Query, Req } from '@nestjs/common';
+import {
+  ApiBadRequestResponse,
+  ApiBody,
+  ApiCookieAuth,
+  ApiOkResponse,
+  ApiOperation,
+  ApiParam,
+  ApiQuery,
+  ApiTags,
+} from '@nestjs/swagger';
 import { parse } from 'cookie';
 import type { Request } from 'express';
 
 import { RequestError } from '../../../../../../libs/bootstrap/src/http';
+import { ApiHttpError } from '../../../../../../libs/bootstrap/src/swagger';
 import { sessionCookieName } from '../../../../../../libs/shared/src/contracts/session-cookie';
 import { WebController } from '../../../../../../libs/shared/src/decorators/web-controller.decorator';
 import { AuthClient } from '../../../../../../libs/shared/src/modules/auth-client/services/auth-client.service';
 import type { WorkflowsEnvironment } from '../../../configs/schema.config';
 import { WORKFLOWS_SETTINGS } from '../../../configs/schema.config';
-import { createWorkflowDTO, resourceId, saveWorkflowVersionDTO, workflowSort } from '../contracts/dto/workflow.dto';
+import {
+  createWorkflowDTO,
+  resourceId,
+  saveWorkflowVersionDTO,
+  setWorkflowPinDTO,
+  workflowSort,
+} from '../contracts/dto/workflow.dto';
 import type { SaveWorkflowInput } from '../contracts/inputs/save-workflow.input';
 import { operationsOpenApiSchema } from '../contracts/openapi/operations.openapi';
-import { workflowListOpenApiSchema } from '../contracts/openapi/workflow-list.openapi';
+import {
+  setWorkflowPinOpenApiSchema,
+  workflowDetailOpenApiSchema,
+  workflowListOpenApiSchema,
+  workflowPinOpenApiSchema,
+} from '../contracts/openapi/workflow-list.openapi';
 import type { OwnerResourceParams } from '../contracts/params/workflow.params';
 import type {
   OperationRTO,
@@ -20,6 +41,7 @@ import type {
   SaveWorkflowRTO,
   WorkflowCardRTO,
   WorkflowListItemRTO,
+  WorkflowPinRTO,
 } from '../contracts/rto/workflow.rto';
 import { mapGraphDTOToGraphInput } from '../helpers/map-graph-dto-to-graph-input.helper';
 import {
@@ -64,7 +86,13 @@ export class WorkflowsController {
     description: 'Case-insensitive title substring, trimmed, up to 120 characters',
   })
   @ApiQuery({ name: 'sort', required: false, enum: workflowSort.options, description: 'Defaults to created_desc' })
-  @ApiQuery({ name: 'cursor', required: false, description: 'Use next_cursor with the same q and sort' })
+  @ApiQuery({
+    name: 'pinned_only',
+    required: false,
+    type: Boolean,
+    description: 'Only pinned active workflows of this owner. Defaults to false.',
+  })
+  @ApiQuery({ name: 'cursor', required: false, description: 'Use next_cursor with the same q, sort and pinned_only' })
   @ApiOkResponse({ schema: workflowListOpenApiSchema, description: 'Latest published summaries for the current owner' })
   @Header('Cache-Control', 'no-store')
   async listWorkflows(
@@ -76,7 +104,37 @@ export class WorkflowsController {
     return { items: page.items.map(mapWorkflowCardToRTO), next_cursor: page.nextCursor };
   }
 
+  @Post('workflows/:id/pin')
+  @HttpCode(200)
+  @Header('Cache-Control', 'no-store')
+  @ApiOperation({
+    summary: 'Set the pin state of an active workflow',
+    description:
+      'Requires the matching browser Origin. Repeating the same state is safe and does not create a version.',
+  })
+  @ApiParam({ name: 'id', format: 'uuid', type: String })
+  @ApiBody({ schema: setWorkflowPinOpenApiSchema })
+  @ApiOkResponse({ schema: workflowPinOpenApiSchema, description: 'Persisted pin state' })
+  @ApiBadRequestResponse({ description: 'INVALID_REQUEST. Supply a workflow UUID and exactly one boolean is_pinned.' })
+  @ApiHttpError('AUTH_REQUIRED')
+  @ApiHttpError('ORIGIN_FORBIDDEN')
+  @ApiHttpError('RESOURCE_UNAVAILABLE')
+  @ApiHttpError('REQUEST_TOO_LARGE')
+  @ApiHttpError('SERVICE_UNAVAILABLE')
+  async setPin(@Req() request: Request, @Param('id') rawId: string, @Body() body: unknown): Promise<WorkflowPinRTO> {
+    const ownerId = await this.ownerIdForWrite(request);
+    const id = parseWorkflowDTO(resourceId, rawId);
+    const dto = parseWorkflowDTO(setWorkflowPinDTO, body);
+    const pinned = await this.workflows.setPin({ ownerId, id }, dto.is_pinned).catch(toWorkflowHttpError);
+    return { id, is_pinned: pinned };
+  }
+
   @Get('workflows/:id')
+  @ApiParam({ name: 'id', format: 'uuid', type: String })
+  @ApiOkResponse({
+    schema: workflowDetailOpenApiSchema,
+    description: 'Workflow summary and pin state for the current owner',
+  })
   @Header('Cache-Control', 'no-store')
   async getWorkflow(
     @Req() request: Request,
@@ -110,7 +168,7 @@ export class WorkflowsController {
   @Post('workflows')
   @Header('Cache-Control', 'no-store')
   async createWorkflow(@Req() request: Request, @Body() body: unknown): Promise<SaveWorkflowRTO> {
-    const ownerId = await this.ownerIdForSave(request);
+    const ownerId = await this.ownerIdForWrite(request);
     try {
       const dto = parseWorkflowDTO(createWorkflowDTO, body);
       const input: SaveWorkflowInput = {
@@ -129,7 +187,7 @@ export class WorkflowsController {
   @Post('workflows/:id/versions')
   @Header('Cache-Control', 'no-store')
   async saveVersion(@Req() request: Request, @Param('id') id: string, @Body() body: unknown): Promise<SaveWorkflowRTO> {
-    const ownerId = await this.ownerIdForSave(request);
+    const ownerId = await this.ownerIdForWrite(request);
     try {
       const dto = parseWorkflowDTO(saveWorkflowVersionDTO, body);
       const input: SaveWorkflowInput = {
@@ -151,7 +209,7 @@ export class WorkflowsController {
     return this.auth.getOwnerId(name, parse(request.headers.cookie ?? '')[name]);
   }
 
-  private async ownerIdForSave(request: Request): Promise<string> {
+  private async ownerIdForWrite(request: Request): Promise<string> {
     const ownerId = await this.ownerId(request);
     if (request.get('origin') !== this.settings.APP_ORIGIN) {
       throw new RequestError('ORIGIN_FORBIDDEN');
