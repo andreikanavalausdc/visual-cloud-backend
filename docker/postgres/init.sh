@@ -22,7 +22,8 @@ SQL
 
   psql -X -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname "$USERS_DB_DATABASE" \
     --single-transaction --set "users_role=$USERS_DB_USERNAME" \
-    --file /opt/visual-cloud/postgres/users.sql --file - <<'SQL'
+    --file /opt/visual-cloud/postgres/users.sql \
+    --file /opt/visual-cloud/postgres/install-registration.sql --file - <<'SQL'
 GRANT USAGE ON SCHEMA app TO :"users_role";
 GRANT SELECT ON app.users TO :"users_role";
 SQL

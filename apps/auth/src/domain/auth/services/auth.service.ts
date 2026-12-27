@@ -3,6 +3,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { Injectable } from '@nestjs/common';
 
 import type { UserProfile, VerifyCredentialsInput } from '../../../../../../libs/shared/src/contracts/user-profile';
+import type { RegistrationInput } from '../../../../../../libs/shared/src/contracts/users.contract';
 import { UsersClient } from '../../../modules/users-client/services/users-client.service';
 import { SessionsRepository } from '../../session/repositories/sessions.repository';
 import { AuthError } from '../exceptions/auth.error';
@@ -19,6 +20,10 @@ export class AuthService {
     private readonly users: UsersClient,
     private readonly sessions: SessionsRepository,
   ) {}
+
+  async register(input: RegistrationInput): Promise<boolean> {
+    return (await this.users.register(input)) !== null;
+  }
 
   async login(
     input: VerifyCredentialsInput,

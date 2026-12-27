@@ -88,14 +88,16 @@ export class RunsService {
     params: Pick<CreateRunInput, 'ownerId' | 'workflowVersionId' | 'inputUploadId'>,
     session: SessionCredentials,
   ): Promise<ForecastSet> {
-    const [workflow, upload] = await Promise.all([
+    const [workflow, { input: upload, matchingInputIds, csvShape }] = await Promise.all([
       this.workflows.readWorkflow(params.workflowVersionId, session),
-      this.uploads.readRunInput(params),
+      this.uploads.readForecastInput(params),
     ]);
     return this.selection.forecast({
       ownerId: params.ownerId,
       workflowVersionId: params.workflowVersionId,
       input: upload,
+      matchingInputIds,
+      csvShape,
       steps: executionOrder(workflow, upload.media_kind),
     });
   }

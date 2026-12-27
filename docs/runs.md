@@ -28,6 +28,32 @@ published workflow version, input upload, and active selection profile. A new ru
 returns `409 FORECAST_STALE`. An accepted request remains replayable after expiry. Earlier local clients can still omit
 `forecast_id` or send `"local"`. Those requests select runtimes under the active profile.
 
+### Adaptive CSV forecasts
+
+Set `RUNS_ADAPTIVE_CSV=true` in Runs to enable the optional local model. It applies only to CSV on the built-in
+local profile from the image-execution migration when every priority can launch. AWS delivery always bypasses it.
+Switching this setting affects new estimates only. The runtime selector, execution and measured costs are unchanged.
+
+**Time.** Uploads verifies the local file and returns a row count, column count and sampled numeric fraction
+only on the internal forecast request. The sample covers up to 128 data records, with a 128 KiB and 256-column
+bound. Uploads also looks up at most 1,000 available original CSV uploads with the same owner, size and digest.
+Runs uses successful local Worker measurements from the same owner and profile. For matching content and the
+same workflow version it uses the median of up to seven recent durations. For new inputs it estimates individual
+steps and dispatch time from file structure, load and up to 64 prior runs. With no shape data it falls back to
+recent matching durations per priority or the modeled time. Ranges in `uncertainty_note` are approximate.
+File matches and calibration data stay internal.
+
+**Cost.** The [benchmark table](../apps/runs/src/domain/selection/helpers/csv-benchmarks.ts) contains medians
+from five samples per point, measured in Frankfurt on 2026-12-26. Each row gives input and output bytes and
+per-runtime milliseconds and billionths of a US dollar. The model interpolates within the sampled range for
+Validate, Filter (EQ and GT), Transform and Export v1. It applies the configured priority score to the simulated
+Worker, Lambda and Fargate options. If any step lacks a matching range or operation, the whole graph keeps its
+base cost. The simulation assumes 20 reference runs per minute and 21.1% Worker utilization. It covers compute
+before tax and excludes retries and orchestration. Display these values as estimates with `LIMITED` evidence.
+
+All three priorities can have the same Worker time and different simulated costs. The recommendation uses the
+final estimates. Actual delivery still uses the configured local Worker.
+
 ### Forecast recommendations
 
 The forecast response includes `recommended_priority` and `recommendation_reason` at the top level. Both are null

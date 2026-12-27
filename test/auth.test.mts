@@ -11,6 +11,7 @@ import { z } from 'zod';
 
 import authAppModule from '../apps/auth/src/app.module.js';
 import authDatabase from '../apps/auth/src/configs/auth-data-source.js';
+import registrationRateLimit from '../apps/auth/src/domain/auth/helpers/registration-rate-limit.js';
 import authSession from '../apps/auth/src/domain/session/entities/session.schema.js';
 import usersAppModule from '../apps/users/src/app.module.js';
 import usersDatabase from '../apps/users/src/configs/users-data-source.js';
@@ -49,6 +50,14 @@ function sessionCookie(response: Response): string {
   assert.ok(cookie);
   return cookie;
 }
+
+await test('registration caps attempts across clients and releases both limits at the window boundary', () => {
+  const limit = new registrationRateLimit.RegistrationRateLimit();
+  for (let i = 0; i < 20; i++) assert.equal(limit.reserve('client-' + (i % 4), 0), 0);
+  assert.equal(limit.reserve('new-client', 59_999), 1);
+  assert.equal(limit.reserve('client-0', 60_000), 0);
+  assert.equal(limit.reserve('new-client', 60_000), 0);
+});
 
 await test('BE-03 Users and Auth over HTTP with isolated PostgreSQL databases', async (t) => {
   const base = databaseConfig.databaseEnvironment.parse(process.env);
@@ -178,8 +187,14 @@ await test('BE-03 Users and Auth over HTTP with isolated PostgreSQL databases', 
     assert.deepEqual(Object.keys(auth.paths).sort(), [
       '/api/v1/auth/login',
       '/api/v1/auth/logout',
+      '/api/v1/auth/register',
+      '/api/v1/auth/registration',
       '/api/v1/auth/session',
     ]);
+    assert.ok(auth.paths['/api/v1/auth/registration']?.get?.responses['200']);
+    const signup = auth.paths['/api/v1/auth/register']?.post?.responses;
+    for (const status of [204, 400, 403, 404, 409, 429]) assert.ok(signup?.[status]);
+    assert.ok(z.object({ headers: z.object({ 'Retry-After': z.object({}) }) }).safeParse(signup?.['429']).success);
     assert.deepEqual(auth.paths['/api/v1/auth/session']?.get?.security, [{ session: [] }]);
     assert.deepEqual(Object.keys(auth.paths['/api/v1/auth/logout']?.post?.responses ?? {}).sort(), [
       '204',
@@ -194,10 +209,27 @@ await test('BE-03 Users and Auth over HTTP with isolated PostgreSQL databases', 
     assert.ok(!usersJson.includes(internalToken));
     const users = specification.parse(JSON.parse(usersJson));
     assert.deepEqual(Object.keys(users.paths).sort(), [
+      '/internal/v1/users/register',
       '/internal/v1/users/verify-credentials',
       '/internal/v1/users/{id}',
     ]);
+    assert.deepEqual(users.paths['/internal/v1/users/register']?.post?.security, [{ 'users-internal': [] }]);
     assert.deepEqual(users.paths['/internal/v1/users/{id}']?.get?.security, [{ 'users-internal': [] }]);
+  });
+
+  const signup = {
+    email: 'be04-other@example.test',
+    username: 'be04-other',
+    password: randomBytes(24).toString('base64url'),
+  };
+  await t.test('registration is off by default and the internal endpoint requires a service token', async () => {
+    const flag = await authFetch('registration');
+    assert.equal(flag.status, 200);
+    assert.deepEqual(await flag.json(), { enabled: false });
+    assert.equal(await errorCode(await authFetch('register', jsonBody(signup)), 404), 'RESOURCE_UNAVAILABLE');
+    const internal = await fetch(usersOrigin + '/internal/v1/users/register', jsonBody(signup));
+    assert.equal(await errorCode(internal, 401), 'AUTH_REQUIRED');
+    assert.equal(await profiles.count(), 1);
   });
 
   await t.test('rejects anonymous access and protects the internal Users endpoint', async () => {
@@ -288,6 +320,96 @@ await test('BE-03 Users and Auth over HTTP with isolated PostgreSQL databases', 
     assert.equal(await errorCode(await authFetch('login', init), 401), 'INVALID_CREDENTIALS');
   });
 
+  await t.test('registration upgrades existing Users without granting table writes or public execution', async () => {
+    const sql = await readFile('docker/postgres/users-open-registration.sql', 'utf8');
+    await usersAdmin.query(sql);
+    await usersAdmin.query('GRANT EXECUTE ON FUNCTION app.register_account(text, text, text) TO ' + usersRole.username);
+    await usersAdmin.query(sql);
+    const privileges: unknown = await usersAdmin.query(
+      `SELECT has_table_privilege($1, 'app.users', 'INSERT') AS can_insert,
+              has_function_privilege($1, 'app.register_account(text,text,text)', 'EXECUTE') AS can_register,
+              has_function_privilege($2, 'app.register_account(text,text,text)', 'EXECUTE') AS other_role`,
+      [usersRole.username, authRole.username],
+    );
+    assert.deepEqual(privileges, [{ can_insert: false, can_register: true, other_role: false }]);
+    assert.equal(await profiles.count(), 1);
+  });
+
+  await authApp.close();
+  apps.delete(authApp);
+  authApp = await authAppModule.createAuthApp({ ...authSettings, AUTH_SELF_REGISTRATION: 'true' });
+  apps.add(authApp);
+  await authApp.listen(0, '127.0.0.1');
+  authOrigin = await authApp.getUrl();
+
+  await t.test('open registration requires the browser origin and strict account fields', async () => {
+    const flag = await authFetch('registration');
+    assert.equal(flag.status, 200);
+    assert.equal(flag.headers.get('cache-control'), 'no-store');
+    assert.deepEqual(await flag.json(), { enabled: true });
+    const forged = await authFetch('register', {
+      ...jsonBody(signup),
+      headers: { Origin: 'https://other.example.test', 'Content-Type': 'application/json' },
+    });
+    assert.equal(await errorCode(forged, 403), 'ORIGIN_FORBIDDEN');
+    for (const invalid of [
+      { email: 'invalid' },
+      { username: '-invalid' },
+      { username: 'ab' },
+      { username: 'a'.repeat(33) },
+      { password: 'a'.repeat(13) + '😀' },
+      { password: 'a'.repeat(1025) },
+      { confirm_password: signup.password },
+    ]) {
+      assert.equal(
+        await errorCode(await authFetch('register', jsonBody({ ...signup, ...invalid })), 400),
+        'INVALID_REQUEST',
+      );
+    }
+    assert.equal(await profiles.count(), 1);
+  });
+
+  await t.test(
+    'concurrent signup creates one active normalized account and no session, and throttles duplicates',
+    async () => {
+      const normalized = { ...signup, email: ' BE04-OTHER@EXAMPLE.TEST ', username: ' Be04-Other ' };
+      const [left, right] = await Promise.all([
+        authFetch('register', jsonBody(signup)),
+        authFetch('register', jsonBody(normalized)),
+      ]);
+      assert.deepEqual([left.status, right.status].sort(), [204, 409]);
+      const created = left.status === 204 ? left : right;
+      assert.equal(created.headers.get('cache-control'), 'no-store');
+      assert.equal(created.headers.get('set-cookie'), null);
+      assert.equal(await created.text(), '');
+      assert.equal(await errorCode(left.status === 409 ? left : right, 409), 'REGISTRATION_UNAVAILABLE');
+      for (const duplicate of [
+        { email: signup.email, username: 'other-user', password },
+        { email: 'new@example.test', username: signup.username, password },
+        { email: publicProfile.email, username: 'different', password: signup.password },
+      ]) {
+        assert.equal(
+          await errorCode(await authFetch('register', jsonBody(duplicate)), 409),
+          'REGISTRATION_UNAVAILABLE',
+        );
+      }
+      const throttled = await authFetch(
+        'register',
+        jsonBody({ ...signup, email: 'another@example.test', username: 'another' }),
+      );
+      assert.equal(throttled.status, 429);
+      assert.match(throttled.headers.get('retry-after') ?? '', /^(?:[1-9]|[1-5][0-9]|60)$/);
+      z.object({ error: z.object({ code: z.literal('REGISTRATION_RATE_LIMITED'), retryable: z.literal(true) }) }).parse(
+        await throttled.json(),
+      );
+      assert.equal(await sessions.count(), 0);
+      assert.equal(await profiles.count(), 2);
+      const profile = await profiles.findOneByOrFail({ email: signup.email });
+      assert.equal(profile.username, signup.username);
+      assert.equal(profile.isActive, true);
+    },
+  );
+
   await t.test('BE-04 Workflows over HTTP with real Users, Auth and PostgreSQL', async (workflowTests) => {
     const database = 'be04_workflows_' + suffix;
     await admin.query('CREATE DATABASE ' + database + ' OWNER ' + authRole.username);
@@ -295,14 +417,16 @@ await test('BE-03 Users and Auth over HTTP with isolated PostgreSQL databases', 
     await admin.query('REVOKE CONNECT ON DATABASE ' + database + ' FROM PUBLIC');
     await profiles.update({ id: publicProfile.id }, { isActive: true });
 
-    const otherProfile = { id: randomUUID(), email: 'be04-other@example.test', username: 'be04-other' };
-    await profiles.insert({
-      ...otherProfile,
-      passwordHash: await accountPassword.hashPassword(password),
-      isActive: true,
-    });
     const owner = sessionCookie(await authFetch('login', jsonBody(credentials)));
-    const other = sessionCookie(await authFetch('login', jsonBody({ email: otherProfile.email, password })));
+    const login = await authFetch('login', jsonBody({ email: signup.email, password: signup.password }));
+    assert.equal(login.status, 200);
+    const other = sessionCookie(login);
+    const session = await authFetch('session', { headers: { Cookie: other } });
+    const registered = z.object({
+      user: z.strictObject({ id: z.uuid(), email: z.literal(signup.email), username: z.literal(signup.username) }),
+      capabilities: z.object({ registration: z.literal(true) }),
+    });
+    assert.deepEqual(registered.parse(await session.json()), registered.parse(await login.json()));
 
     await registerWorkflowCases(workflowTests, {
       config: {

@@ -10,6 +10,20 @@ export const credentialsSchema = z.strictObject({
   password: z.string().min(1).max(1024),
 }) satisfies z.ZodType<VerifyCredentialsInput>;
 
+export const registrationSchema = credentialsSchema.extend({
+  username: z
+    .string()
+    .trim()
+    .toLowerCase()
+    .pipe(z.string().regex(/^[a-z0-9][a-z0-9_.-]{2,31}$/)),
+  password: z
+    .string()
+    .max(1024)
+    .refine((value) => [...value].length >= 15),
+});
+
+export type RegistrationInput = z.infer<typeof registrationSchema>;
+
 export const publicUserSchema = z.strictObject({
   id: accountId,
   email: z.string().min(1),

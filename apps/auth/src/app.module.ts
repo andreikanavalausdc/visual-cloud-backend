@@ -33,6 +33,7 @@ export async function createAuthApp(config: AuthEnvironment): Promise<NestExpres
     },
     config.APP_ORIGIN,
   );
+  app.set('trust proxy', 'loopback');
   const document = new DocumentBuilder()
     .setTitle('Visual Cloud Auth API')
     .setDescription(

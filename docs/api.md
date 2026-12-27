@@ -15,16 +15,39 @@ Uploads retains the file when metadata publication returns an uncertain result. 
 
 | Route                      | Expected behavior                                                                                                                        |
 | -------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /api/v1/auth/registration` | Returns `200` with `{enabled}` before sign-in. |
+| `POST /api/v1/auth/register` | Accepts JSON `{email, username, password}`. Returns `204` on success. |
 | `POST /api/v1/auth/login`  | Accepts JSON `{email, password}`. Returns `200` with `{user, capabilities}` and sets a session cookie. Invalid credentials return `401`. |
 | `GET /api/v1/auth/session` | Returns `200` with `{user, capabilities}` for an active session or `401 AUTH_REQUIRED`.                                                  |
 | `POST /api/v1/auth/logout` | Revokes the session, clears the cookie, and returns `204`.                                                                               |
 
-Login and logout require an `Origin` header equal to `APP_ORIGIN`. Browser requests include credentials. The cookie
+Registration, login and logout require an `Origin` header equal to `APP_ORIGIN`. Browser requests include credentials. The cookie
 lasts eight hours. With an HTTPS origin, Auth sets a `Secure`, host-only `__Host-vcp_session` cookie. HTTP is available
 for loopback development.
 
 For a manual check, log in, send the session cookie to the session route, log out, and repeat the session request with
 the original cookie. Expect `200 → 200 → 204 → 401`.
+
+### Self-registration
+
+[Enable registration](../README.md#optional-registration-and-adaptive-csv-forecasts) before exposing the form.
+Use the public registration flag on the sign-in page. Login and session responses also expose
+`capabilities.registration`. After a successful registration, sign in with the new credentials to obtain a session.
+Confirm the password in the browser and submit only the three fields listed above.
+
+Auth trims and lowercases email and username. The normalized username is 3–32 characters, starts with an ASCII
+letter or digit, and may also contain dots, underscores and hyphens. Passwords require at least 15 Unicode code
+points and at most 1024 UTF-16 code units. The server preserves spaces in passwords.
+
+Invalid input returns `400 INVALID_REQUEST`. A mismatched Origin returns `403 ORIGIN_FORBIDDEN`. Disabled registration
+returns `404 RESOURCE_UNAVAILABLE`. A duplicate email or username returns the same `409 REGISTRATION_UNAVAILABLE`.
+Each Auth process accepts up to five valid attempts per client IP and 20 in total per 60-second window.
+On `429 REGISTRATION_RATE_LIMITED`, wait for the number of seconds in `Retry-After`.
+
+Forward both public routes to Auth, preserving the browser Origin. Auth trusts a loopback proxy for client IP
+information. The proxy should supply the client address in `X-Forwarded-For`. Keep the token-protected
+`POST /internal/v1/users/register` route private. Users hashes the password and calls `app.register_account`.
+The Users role has no direct insert permission on `app.users`.
 
 ## Workflows API
 

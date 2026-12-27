@@ -2,6 +2,7 @@ import {
   Body,
   Get,
   Header,
+  Headers,
   Param,
   Post,
   Query,
@@ -12,6 +13,7 @@ import {
 } from '@nestjs/common';
 import { ApiExcludeController } from '@nestjs/swagger';
 
+import type { CsvForecastMetadata } from '../../../../../../libs/shared/src/contracts/csv-forecast.contract';
 import { InternalController } from '../../../../../../libs/shared/src/decorators/internal-controller.decorator';
 import {
   parseUploadDTO,
@@ -69,11 +71,17 @@ export class InternalUploadsController {
 
   @Get('uploads/:id/run-input')
   @Header('Cache-Control', 'no-store')
-  async getRunInput(@Param('id') rawId: string, @Query() query: unknown): Promise<UploadRTO> {
+  async getRunInput(
+    @Param('id') rawId: string,
+    @Query() query: unknown,
+    @Headers('x-forecast-history') history?: string,
+  ): Promise<UploadRTO & CsvForecastMetadata> {
     const id = parseUploadDTO(uploadIdDTO, rawId);
     const dto = parseUploadDTO(uploadOwnerDTO, query);
-    const upload = await this.uploads.getRunInput({ ownerId: dto.owner_id, id }).catch(toUploadHttpError);
-    return mapUploadToRTO(upload);
+    const { upload, metadata } = await this.uploads
+      .getRunInput({ ownerId: dto.owner_id, id }, history === 'csv')
+      .catch(toUploadHttpError);
+    return { ...mapUploadToRTO(upload), ...metadata };
   }
 
   @Get('uploads/:id')

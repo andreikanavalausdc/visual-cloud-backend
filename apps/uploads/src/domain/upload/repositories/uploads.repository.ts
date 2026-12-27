@@ -12,6 +12,25 @@ type NewUpload = Omit<Upload, 'createdAt'>;
 export class UploadsRepository {
   constructor(private readonly database: DataSource) {}
 
+  async matchingCsvInputs(upload: Upload): Promise<string[]> {
+    const matches = await this.database
+      .getRepository(uploadSchema)
+      .createQueryBuilder('u')
+      .select(['u.id'])
+      .where('u.ownerId = :owner AND u.sha256 = :digest AND u.sizeBytes = :size', {
+        owner: upload.ownerId,
+        digest: upload.sha256,
+        size: upload.sizeBytes,
+      })
+      .andWhere("u.mediaKind = 'CSV' AND u.state = 'COMPLETE' AND u.sourceAttemptId IS NULL")
+      .andWhere('(u.expiresAt IS NULL OR u.expiresAt > CURRENT_TIMESTAMP)')
+      .orderBy('u.createdAt', 'DESC')
+      .addOrderBy('u.id', 'DESC')
+      .take(1000)
+      .getMany();
+    return matches.map((row) => row.id);
+  }
+
   findById(params: OwnerUploadParams): Promise<Upload | null> {
     return this.database.getRepository(uploadSchema).findOneBy({ id: params.id, ownerId: params.ownerId });
   }

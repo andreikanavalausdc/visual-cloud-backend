@@ -1,9 +1,11 @@
 import { randomUUID } from 'node:crypto';
 
-import { Injectable } from '@nestjs/common';
+import { Inject, Injectable } from '@nestjs/common';
 import type { EntityManager } from 'typeorm';
 import { DataSource } from 'typeorm';
 
+import type { RunsEnvironment } from '../../../configs/schema.config';
+import { RUNS_SETTINGS, usesAdaptiveCsv } from '../../../configs/schema.config';
 import type { CreateRunInput } from '../../run/contracts/inputs/create-run.input';
 import { runPriority } from '../../run/contracts/run-status.types';
 import type {
@@ -15,6 +17,9 @@ import type {
   SelectRuntimeInput,
 } from '../contracts/selection.types';
 import { SelectionError } from '../exceptions/selection.error';
+import { adaptiveCsv } from '../helpers/adaptive-csv.helper';
+import { compareCsv } from '../helpers/csv-comparison.helper';
+import { withCsvHistory } from '../helpers/csv-history.helper';
 import { forecastWorkflow } from '../helpers/forecast-workflow.helper';
 import { formatCost } from '../helpers/format-cost.helper';
 import { SelectionRepository } from '../repositories/selection.repository';
@@ -27,6 +32,8 @@ export class SelectionService {
   constructor(
     private readonly database: DataSource,
     private readonly repository: SelectionRepository,
+    @Inject(RUNS_SETTINGS)
+    private readonly settings: Pick<RunsEnvironment, 'RUNS_ADAPTIVE_CSV' | 'AWS_STATE_MACHINE_ARN'> = {},
   ) {}
 
   forecast(params: ForecastParams): Promise<ForecastSet> {
@@ -38,7 +45,7 @@ export class SelectionService {
 
       const { policy, costModel } = profile.definition;
       const now = new Date();
-      const forecast: ForecastSet = {
+      const standard: ForecastSet = {
         id: randomUUID(),
         workflowVersionId: params.workflowVersionId,
         inputUploadId: params.input.id,
@@ -59,6 +66,12 @@ export class SelectionService {
           (priority) => forecastWorkflow(profile.definition, params, priority).forecast,
         ),
       };
+      let forecast = standard;
+      if (usesAdaptiveCsv(this.settings)) {
+        const simulation = compareCsv(profile, params, standard);
+        const previous = await withCsvHistory(manager, profile, params, simulation);
+        forecast = await adaptiveCsv(manager, profile, params, previous, simulation);
+      }
       await this.repository.saveForecast(manager, { forecast, ownerId: params.ownerId, profileId: profile.id });
       return forecast;
     });
