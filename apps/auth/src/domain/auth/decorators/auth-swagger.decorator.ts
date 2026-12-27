@@ -9,8 +9,44 @@ import {
 } from '@nestjs/swagger';
 
 import { ApiHttpError } from '../../../../../../libs/bootstrap/src/swagger';
-import { credentialsOpenApiSchema } from '../../../../../../libs/shared/src/contracts/users.openapi';
+import {
+  credentialsOpenApiSchema,
+  registrationOpenApiSchema,
+} from '../../../../../../libs/shared/src/contracts/users.openapi';
 import { sessionOpenApiSchema } from '../contracts/openapi/session.openapi';
+
+export function ApiAuthRegistration(): MethodDecorator {
+  return applyDecorators(
+    ApiOkResponse({
+      description: 'Self-registration availability for this deployment',
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['enabled'],
+        properties: { enabled: { type: 'boolean' } },
+      },
+    }),
+    ApiOperation({ summary: 'Check whether self-registration is enabled' }),
+  );
+}
+
+export function ApiAuthRegister(): MethodDecorator {
+  return applyDecorators(
+    ApiHttpError('SERVICE_UNAVAILABLE'),
+    ApiHttpError('REGISTRATION_RATE_LIMITED'),
+    ApiHttpError('REQUEST_TOO_LARGE'),
+    ApiHttpError('REGISTRATION_UNAVAILABLE'),
+    ApiHttpError('RESOURCE_UNAVAILABLE'),
+    ApiHttpError('ORIGIN_FORBIDDEN'),
+    ApiHttpError('INVALID_REQUEST'),
+    ApiNoContentResponse({ description: 'Account created. Sign in separately to start a session.' }),
+    ApiBody({ schema: registrationOpenApiSchema }),
+    ApiOperation({
+      summary: 'Register a new account',
+      description: 'Requires the Origin header to match APP_ORIGIN. Returns 404 when self-registration is disabled.',
+    }),
+  );
+}
 
 export function ApiAuthLogin(): MethodDecorator {
   return applyDecorators(

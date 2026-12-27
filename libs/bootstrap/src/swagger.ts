@@ -3,7 +3,7 @@ import type { OpenAPIObject, SwaggerCustomOptions } from '@nestjs/swagger';
 import { ApiResponse, SwaggerModule } from '@nestjs/swagger';
 
 import type { RequestError } from './http';
-import { publicErrors } from './http';
+import { isRetryableError, publicErrors } from './http';
 
 export function setupSwagger(
   app: INestApplication,
@@ -33,6 +33,16 @@ export function ApiHttpError(
   }
   return ApiResponse({
     status,
+    ...(code === 'REGISTRATION_RATE_LIMITED'
+      ? {
+          headers: {
+            'Retry-After': {
+              description: 'Seconds until the next registration window.',
+              schema: { type: 'integer', minimum: 1, maximum: 60 },
+            },
+          },
+        }
+      : {}),
     description: [message, ...responses.map((response) => response.message)].join(' / '),
     schema: {
       type: 'object',
@@ -45,7 +55,7 @@ export function ApiHttpError(
             code: { type: 'string', enum: [code, ...otherCodes] },
             message: { type: 'string', example: message },
             field_errors: { type: 'array', items: {}, maxItems: 0 },
-            retryable: { type: 'boolean', example: code === 'SERVICE_UNAVAILABLE' },
+            retryable: { type: 'boolean', example: isRetryableError(code) },
             correlation_id: { type: 'string', format: 'uuid' },
           },
         },

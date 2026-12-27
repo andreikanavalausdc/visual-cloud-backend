@@ -16,6 +16,8 @@ export const publicErrors = {
   INVALID_CREDENTIALS: { status: 401, message: 'Email or password is incorrect' },
   ORIGIN_FORBIDDEN: { status: 403, message: 'Request origin is not allowed' },
   RESOURCE_UNAVAILABLE: { status: 404, message: 'Resource is unavailable' },
+  REGISTRATION_UNAVAILABLE: { status: 409, message: 'Could not register with those details' },
+  REGISTRATION_RATE_LIMITED: { status: 429, message: 'Too many registration attempts. Try again shortly' },
   VERSION_CONFLICT: { status: 409, message: 'Workflow has a newer published version' },
   REQUEST_KEY_CONFLICT: { status: 409, message: 'Request key was already used for a different request' },
   FORECAST_STALE: { status: 409, message: 'Refresh the workflow forecast before starting a run' },
@@ -39,6 +41,10 @@ export const publicErrors = {
 };
 
 type ErrorCode = keyof typeof publicErrors;
+
+export function isRetryableError(code: ErrorCode): boolean {
+  return code === 'SERVICE_UNAVAILABLE' || code === 'REGISTRATION_RATE_LIMITED';
+}
 
 interface RequestErrorOptions extends ErrorOptions {
   fieldErrors?: {
@@ -88,7 +94,7 @@ class SafeHttpErrors implements ExceptionFilter {
           message: details.message,
           field_errors: requestDetails?.fieldErrors ?? [],
           current_version_id: requestDetails?.currentVersionId,
-          retryable: code === 'SERVICE_UNAVAILABLE',
+          retryable: isRetryableError(code),
           correlation_id: randomUUID(),
         },
       });

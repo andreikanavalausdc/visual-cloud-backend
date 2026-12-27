@@ -15,6 +15,30 @@ export const credentialsOpenApiSchema: SchemaObject = {
   },
 };
 
+export const registrationOpenApiSchema: SchemaObject = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['email', 'username', 'password'],
+  properties: {
+    ...credentialsOpenApiSchema.properties,
+    username: {
+      type: 'string',
+      minLength: 3,
+      maxLength: 32,
+      pattern: '^[a-z0-9][a-z0-9_.-]{2,31}$',
+      description: 'The pattern applies after trimming whitespace and converting to lowercase.',
+    },
+    password: {
+      type: 'string',
+      format: 'password',
+      writeOnly: true,
+      minLength: 15,
+      maxLength: 1024,
+      description: 'At least 15 Unicode code points and at most 1024 UTF-16 code units. Whitespace is preserved.',
+    },
+  },
+};
+
 export const publicUserOpenApiSchema: SchemaObject = {
   type: 'object',
   additionalProperties: false,
