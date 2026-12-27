@@ -19,6 +19,7 @@ const page = z.object({
   items: z
     .strictObject({
       ...legacyItem.shape,
+      is_pinned: z.boolean(),
       input_kind: z.enum(['CSV', 'IMAGE']).nullable(),
       node_count: z.int().min(0).max(30),
       operation_codes: z.string().array(),
@@ -86,6 +87,7 @@ export async function verifyWorkflowPagination(
   read: Read,
   otherCookie: string,
   ownedId: string,
+  save: (path: string, body: object) => Promise<Response>,
 ) {
   const existing = await readWorkflowPage(read);
   assert.equal((await read('workflows?sort=bad', '')).status, 401);
@@ -147,7 +149,8 @@ export async function verifyWorkflowPagination(
       })
       .map((row) => row.id);
   }
-  for (const sort of ['created_asc', 'created_desc', 'name_asc', 'name_desc', 'steps_asc', 'steps_desc']) {
+  const sorts = ['created_asc', 'created_desc', 'name_asc', 'name_desc', 'steps_asc', 'steps_desc'];
+  for (const sort of sorts) {
     const first = await readWorkflowPage(read, { sort });
     assert.equal(first.items.length, 50);
     assert.ok(first.next_cursor);
@@ -198,4 +201,57 @@ export async function verifyWorkflowPagination(
   await invalid({ ...next, cursor });
   await invalid({ cursor: next.cursor });
   await invalid(next, otherCookie);
+
+  await t.test('BE-14.3 pins beyond page one have independent pagination, filters and cursors', async (context) => {
+    const pinned = { pinned_only: 'true' };
+    assert.deepEqual(await readWorkflowPage(read, { pinned_only: 'false' }), legacy);
+    const pin = await save('workflows/' + target.id + '/pin', { is_pinned: true });
+    assert.equal(pin.status, 200);
+    assert.deepEqual(await pin.json(), { id: target.id, is_pinned: true });
+    const expected = { ...last.items.at(-1), is_pinned: true };
+    assert.deepEqual(await readWorkflowPage(read, pinned), { items: [expected], next_cursor: null });
+    assert.deepEqual((await readWorkflowPage(read, { cursor })).items.at(-1), expected);
+    assert.deepEqual(await readWorkflowPage(read), legacy);
+
+    // Populate one more page without issuing fifty extra HTTP requests.
+    const extra = batch.slice(1, 51).map((w) => w.id);
+    await database.query('UPDATE app.workflows SET is_pinned = true WHERE id = ANY($1::uuid[])', [extra]);
+    const pinnedIds = new Set<string>([target.id, ...extra]);
+    const trace = context.mock.method(logger, 'logQuery');
+    const pageOne = await readWorkflowPage(read, pinned);
+    const count = trace.mock.callCount();
+    trace.mock.restore();
+    assert.ok(count > 0 && count <= 2, 'pinned page SQL count: ' + count);
+    assert.equal(pageOne.items.length, 50);
+    assert.ok(pageOne.next_cursor);
+    assert.deepEqual(await readWorkflowPage(read, { ...pinned, cursor: pageOne.next_cursor }), {
+      items: [expected],
+      next_cursor: null,
+    });
+    await invalid({ ...pinned, cursor });
+    await invalid({ ...next, ...pinned });
+    await invalid({ sort: 'created_desc', cursor: pageOne.next_cursor });
+    await invalid({ ...pinned, cursor: pageOne.next_cursor }, otherCookie);
+    await invalid({ ...pinned, cursor: pageOne.next_cursor, q: 'Batch' });
+    await invalid({ pinned_only: '1' });
+    assert.equal((await read('workflows?pinned_only=true&pinned_only=false')).status, 400);
+    assert.deepEqual(await readWorkflowPage(read, { ...pinned, q: 'target' }), {
+      items: [expected],
+      next_cursor: null,
+    });
+    for (const sort of sorts) {
+      const query = { ...pinned, sort, q: 'Batch' };
+      const first = await readWorkflowPage(read, query);
+      assert.ok(first.next_cursor);
+      const second = await readWorkflowPage(read, { ...query, cursor: first.next_cursor });
+      assert.equal(second.next_cursor, null);
+      const rows = [...first.items, ...second.items];
+      assert.ok(rows.every((item) => item.is_pinned));
+      assert.deepEqual(
+        rows.map((item) => item.id),
+        ordered(sort).filter((id) => pinnedIds.has(id)),
+        sort,
+      );
+    }
+  });
 }

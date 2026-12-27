@@ -68,6 +68,7 @@ export interface WorkflowGraph {
 }
 
 export interface WorkflowListItem extends Workflow {
+  isPinned: boolean;
   latestVersion: VersionSummary | null;
 }
 

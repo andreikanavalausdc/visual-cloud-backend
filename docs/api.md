@@ -54,10 +54,11 @@ The Users role has no direct insert permission on `app.users`.
 | Route                                     | Behavior                                                                           |
 | ----------------------------------------- | ---------------------------------------------------------------------------------- |
 | `GET /api/v1/operations`                  | Defaults to CSV. Use `?input_kind=IMAGE` to list Resize and Export image.          |
-| `GET /api/v1/workflows`                   | Lists the owner's workflows. Accepts optional `q`, `sort` and `cursor`.            |
-| `GET /api/v1/workflows/:id`               | Returns workflow details and the latest published version summary.                 |
+| `GET /api/v1/workflows`                   | Lists active workflows. Supports `pinned_only`, `q`, `sort` and `cursor`.          |
+| `GET /api/v1/workflows/:id`               | Returns workflow details, `is_pinned` and the latest published version summary.    |
 | `GET /api/v1/workflow-versions/:id`       | Returns the exact published graph and operation contracts referenced by its nodes. |
 | `POST /api/v1/workflows`                  | Accepts `{request_key, name, graph}` and publishes version 1.                      |
+| `POST /api/v1/workflows/:id/pin`          | Sets `is_pinned` for one active workflow. Returns the saved state.                 |
 | `POST /api/v1/workflows/:id/versions`     | Accepts `{request_key, base_version_id, graph}` and publishes the next version.    |
 | `GET /api/v1/workflow-saves/:request_key` | Returns the saved result as `{state: "SUCCEEDED", result}` once committed.         |
 
@@ -74,15 +75,44 @@ matches everything. Search matches a literal substring of the name ignoring case
 | `steps_asc`, `steps_desc`               | Number of nodes in the latest published version, zero without a version |
 
 Ties use the workflow UUID in the same direction. Repeat the same query with `cursor` set to the URL-encoded
-`next_cursor` until it is null. A request without `q` or `sort` retains the original UUID cursor. If either is supplied,
-the cursor is opaque and bound to the owner, trimmed query and effective sort. Reset it on changes. Invalid query
+`next_cursor` until it is null. The unfiltered library without `q` or `sort` retains the original UUID cursor.
+For pins and queries with `q` or `sort`, the cursor is opaque and bound to the owner, pin filter, trimmed query and
+effective sort. Reset it on changes. Invalid query
 values, malformed tokens and incompatible cursors return HTTP 400 with `INVALID_REQUEST`. Each page reads current data.
 Restart pagination after changes that can move rows in the selected order.
 
 Each item retains `id`, `name`, `created_at`, `archived_at` and `latest_version` (id, version, created_at or null).
 The list adds `input_kind` (CSV or IMAGE), `node_count` and `operation_codes`. Codes follow the edges from the root,
 preserving repeated operations such as `["validate", "filter", "filter", "export"]`. With no published version those
-fields are `null`, `0` and `[]`. Node parameters and files are excluded. The detail endpoint is unchanged.
+fields are `null`, `0` and `[]`. Node parameters and files are excluded. The list and the detail endpoint both include the
+owner's current `is_pinned` flag. The graph and save response shapes stay unchanged.
+
+### Workflow pins
+
+Use `GET /api/v1/workflows?pinned_only=true` to populate the sidebar or the Pinned tab. This query starts from
+the owner's whole active library, including entries outside the current page. It supports the same search and six
+sorts as the library. It defaults to newest creation first. Keep a separate cursor and request subsequent pages
+with `pinned_only=true` until `next_cursor` is null. An omitted or false filter returns the whole active library.
+Only the literal query strings `true` and `false` are accepted.
+
+`POST /api/v1/workflows/{id}/pin` requires the session cookie and a matching `Origin`. Send a JSON object with one
+boolean field. For example, sending `{"is_pinned":true}` returns HTTP 200 with
+`{"id":"00000000-0000-4000-8000-000000000001","is_pinned":true}`. Send `false` to unpin. Repeating the request
+preserves the requested state. Pinning leaves the graph, version and creation date unchanged. Each workflow has
+one owner and one stored flag. Archiving clears the flag. Restored workflows start unpinned.
+
+Malformed IDs, extra fields or a non-boolean value return 400. A missing session returns 401. A missing or
+incorrect Origin returns 403. Foreign, missing and archived workflow IDs all return 404 for this command.
+
+On success update the card, detail and sidebar and refresh the pinned sequence from its first page.
+On failure revert optimistic changes and re-read the server state. Clear cached lists on account changes.
+During rollout, older servers can ignore the filter. Require an explicit boolean `is_pinned` on cards before
+offering commands and render only entries with `is_pinned === true` in the pinned view. The existing
+`workflow_management` capability remains false until other management operations ship.
+
+Apply the Workflows migration before starting the new service. Allow the pin POST route through the reverse proxy
+alongside the versions route. For a code rollback the old service can ignore the extra column. A schema rollback
+drops pin preferences while preserving workflows, saves and published versions.
 
 ### Reading and saving graphs
 

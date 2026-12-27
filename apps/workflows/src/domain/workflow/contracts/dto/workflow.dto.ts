@@ -12,8 +12,11 @@ export const workflowSort = z.enum(['created_desc', 'created_asc', 'name_asc', '
 export const listWorkflowsDTO = z.object({
   q: z.string().trim().max(120).refine(isStorableText).optional(),
   sort: workflowSort.optional(),
+  pinned_only: z.enum(['true', 'false']).optional(),
   cursor: z.string().min(1).max(2048).optional(),
 });
+
+export const setWorkflowPinDTO = z.strictObject({ is_pinned: z.boolean() });
 
 export const graphDTO = z.strictObject({
   nodes: z.array(

@@ -75,6 +75,7 @@ function mapWorkflowGraphToRTO(graph: WorkflowGraph): WorkflowGraphRTO {
 export function mapWorkflowListItemToRTO(workflow: WorkflowListItem): WorkflowListItemRTO {
   return {
     ...mapWorkflowToRTO(workflow),
+    is_pinned: workflow.isPinned,
     latest_version: workflow.latestVersion ? mapVersionSummaryToRTO(workflow.latestVersion) : null,
   };
 }

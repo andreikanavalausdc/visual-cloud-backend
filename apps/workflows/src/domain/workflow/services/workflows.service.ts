@@ -27,6 +27,12 @@ export class WorkflowsService {
     return { items, nextCursor: rows.length > pageSize && last ? workflowCursor(params, last) : null };
   }
 
+  async setPin(params: OwnerResourceParams, isPinned: boolean): Promise<boolean> {
+    const saved = await this.workflows.setPin(params, isPinned);
+    if (saved === null) throw new WorkflowUnavailableError();
+    return saved;
+  }
+
   async getWorkflow(params: OwnerResourceParams): Promise<WorkflowListItem> {
     const workflow = await this.workflows.findWorkflow(params);
     if (!workflow) {

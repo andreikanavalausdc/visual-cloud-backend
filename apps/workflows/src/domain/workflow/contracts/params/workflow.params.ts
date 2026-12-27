@@ -6,6 +6,7 @@ export interface ListWorkflowsParams {
   ownerId: string;
   q: string;
   sort: z.infer<typeof workflowSort>;
+  pinnedOnly: boolean;
   legacy: boolean;
   cursor?: { id: string; key?: string };
 }
