@@ -3,7 +3,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { Injectable } from '@nestjs/common';
 
 import type { UserProfile, VerifyCredentialsInput } from '../../../../../../libs/shared/src/contracts/user-profile';
-import type { RegistrationInput } from '../../../../../../libs/shared/src/contracts/users.contract';
+import type { ProfileUpdate, RegistrationInput } from '../../../../../../libs/shared/src/contracts/users.contract';
 import { UsersClient } from '../../../modules/users-client/services/users-client.service';
 import { SessionsRepository } from '../../session/repositories/sessions.repository';
 import { AuthError } from '../exceptions/auth.error';
@@ -44,7 +44,18 @@ export class AuthService {
     return { user, token };
   }
 
-  async session(token: string | undefined): Promise<UserProfile> {
+  session(token: string | undefined): Promise<UserProfile> {
+    return this.withSession(token, (id) => this.users.findActiveProfile(id));
+  }
+
+  updateProfile(token: string | undefined, changes: ProfileUpdate): Promise<UserProfile> {
+    return this.withSession(token, (id) => this.users.updateProfile(id, changes));
+  }
+
+  private async withSession(
+    token: string | undefined,
+    action: (id: string) => Promise<UserProfile | null>,
+  ): Promise<UserProfile> {
     if (token === undefined) {
       throw new AuthError('AUTH_REQUIRED');
     }
@@ -53,11 +64,12 @@ export class AuthService {
     if (id === null) {
       throw new AuthError('AUTH_REQUIRED');
     }
-    const user = await this.users.findActiveProfile(id);
+    const user = await action(id);
     if (user === null) {
       await this.sessions.revoke(digest);
       throw new AuthError('AUTH_REQUIRED');
     }
+    if (user.id !== id) throw new AuthError('SERVICE_UNAVAILABLE');
     return user;
   }
 

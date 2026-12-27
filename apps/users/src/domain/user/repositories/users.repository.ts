@@ -3,6 +3,7 @@ import { DataSource } from 'typeorm';
 import { z } from 'zod';
 
 import type { UserProfile } from '../../../../../../libs/shared/src/contracts/user-profile';
+import type { ProfileUpdate } from '../../../../../../libs/shared/src/contracts/users.contract';
 import { publicUserSchema } from '../../../../../../libs/shared/src/contracts/users.contract';
 import type { User } from '../entities/user.schema';
 import { userSchema } from '../entities/user.schema';
@@ -21,6 +22,14 @@ export class UsersRepository {
       passwordHash,
     ]);
     return z.array(publicUserSchema).parse(created)[0] ?? null;
+  }
+
+  async updateProfile(id: string, changes: ProfileUpdate): Promise<UserProfile | null> {
+    const rows: unknown = await this.source.query(
+      'SELECT jsonb_strip_nulls(to_jsonb(profile)) AS updated FROM app.update_profile($1, $2) AS profile',
+      [id, JSON.stringify(changes)],
+    );
+    return z.array(z.object({ updated: publicUserSchema })).parse(rows)[0]?.updated ?? null;
   }
 
   findForAuthentication(email: string): Promise<User | null> {

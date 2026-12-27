@@ -7,10 +7,16 @@ import type { UserReply } from '../../../../../../libs/shared/src/contracts/user
 import {
   accountId,
   credentialsSchema,
+  profileUpdateSchema,
   registrationSchema,
 } from '../../../../../../libs/shared/src/contracts/users.contract';
 import { InternalController } from '../../../../../../libs/shared/src/decorators/internal-controller.decorator';
-import { ApiGetActiveProfile, ApiRegisterAccount, ApiVerifyCredentials } from '../decorators/users-swagger.decorator';
+import {
+  ApiGetActiveProfile,
+  ApiRegisterAccount,
+  ApiUpdateProfile,
+  ApiVerifyCredentials,
+} from '../decorators/users-swagger.decorator';
 import { InternalUsersGuard } from '../guards/internal-users.guard';
 import { UsersService } from '../services/users.service';
 
@@ -46,6 +52,17 @@ export class UsersController {
       throw new RequestError('INVALID_REQUEST');
     }
     return { user: await this.users.verifyCredentials(input.data) };
+  }
+
+  @Post(':id/profile')
+  @HttpCode(200)
+  @Header('Cache-Control', 'no-store')
+  @ApiUpdateProfile()
+  async updateProfile(@Param('id') rawId: string, @Body() payload: unknown): Promise<UserReply> {
+    const id = accountId.safeParse(rawId);
+    const changes = profileUpdateSchema.safeParse(payload);
+    if (!id.success || !changes.success) throw new RequestError('INVALID_REQUEST');
+    return { user: await this.users.updateProfile(id.data, changes.data) };
   }
 
   @Get(':id')
