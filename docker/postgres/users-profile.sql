@@ -17,7 +17,7 @@ LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, app AS $$
   UPDATE app.users AS u
      SET display_name = CASE WHEN changes ? 'display_name' THEN changes ->> 'display_name' ELSE u.display_name END,
          avatar_color = CASE WHEN changes ? 'avatar_color' THEN changes ->> 'avatar_color' ELSE u.avatar_color END
-   WHERE u.id = p_id AND u.is_active
+   WHERE u.id = p_id AND u.is_active AND u.email_verified_at IS NOT NULL
      AND jsonb_typeof(changes) = 'object'
      AND changes <> '{}'::jsonb AND changes - 'display_name' - 'avatar_color' = '{}'::jsonb
      AND (NOT changes ? 'display_name' OR jsonb_typeof(changes -> 'display_name') IN ('string', 'null'))

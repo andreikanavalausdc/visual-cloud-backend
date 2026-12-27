@@ -7,9 +7,11 @@ import { RequestError } from '../../../../../../libs/bootstrap/src/http';
 import { ApiHttpError } from '../../../../../../libs/bootstrap/src/swagger';
 import { sessionCookieName } from '../../../../../../libs/shared/src/contracts/session-cookie';
 import {
+  confirmEmailSchema,
   credentialsSchema,
   profileUpdateSchema,
   registrationSchema,
+  resendVerificationSchema,
 } from '../../../../../../libs/shared/src/contracts/users.contract';
 import { WebController } from '../../../../../../libs/shared/src/decorators/web-controller.decorator';
 import type { AuthEnvironment } from '../../../configs/schema.config';
@@ -17,6 +19,7 @@ import { AUTH_SETTINGS } from '../../../modules/users-client/services/users-clie
 import { sessionCapabilities } from '../constants/session-capabilities.constants';
 import type { SessionRTO } from '../contracts/rto/session.rto';
 import {
+  ApiAuthEmailVerification,
   ApiAuthLogin,
   ApiAuthLogout,
   ApiAuthProfile,
@@ -33,6 +36,8 @@ import { AuthService, sessionLifetimeMs } from '../services/auth.service';
 @ApiHttpError('INTERNAL_ERROR')
 export class AuthController {
   private readonly registrationLimit = new RegistrationRateLimit();
+  private readonly resendLimit = new RegistrationRateLimit();
+  private readonly confirmLimit = new RegistrationRateLimit();
   private readonly cookieName: string;
   private readonly cookieOptions: CookieOptions;
 
@@ -69,13 +74,43 @@ export class AuthController {
     if (!input.success) {
       throw new RequestError('INVALID_REQUEST');
     }
-    const retryAfter = this.registrationLimit.reserve(request.ip ?? 'unknown');
-    if (retryAfter !== 0) {
-      response.set('Retry-After', String(retryAfter));
-      throw new RequestError('REGISTRATION_RATE_LIMITED');
-    }
+    this.checkLimit(this.registrationLimit, request, response, 'REGISTRATION_RATE_LIMITED');
     if (!(await this.auth.register(input.data).catch(toAuthHttpError))) {
       throw new RequestError('REGISTRATION_UNAVAILABLE');
+    }
+  }
+
+  @Post('email-verification/resend')
+  @HttpCode(204)
+  @Header('Cache-Control', 'no-store')
+  @ApiAuthEmailVerification('resend')
+  async resendVerification(
+    @Body() payload: unknown,
+    @Req() request: Request,
+    @Res({ passthrough: true }) response: Response,
+  ): Promise<void> {
+    this.requireBrowserOrigin(request);
+    const input = resendVerificationSchema.safeParse(payload);
+    if (!input.success) throw new RequestError('INVALID_REQUEST');
+    this.checkLimit(this.resendLimit, request, response, 'EMAIL_VERIFICATION_RATE_LIMITED');
+    await this.auth.resendVerification(input.data.email).catch(toAuthHttpError);
+  }
+
+  @Post('email-verification/confirm')
+  @HttpCode(204)
+  @Header('Cache-Control', 'no-store')
+  @ApiAuthEmailVerification('confirm')
+  async confirmEmail(
+    @Body() payload: unknown,
+    @Req() request: Request,
+    @Res({ passthrough: true }) response: Response,
+  ): Promise<void> {
+    this.requireBrowserOrigin(request);
+    const input = confirmEmailSchema.safeParse(payload);
+    if (!input.success) throw new RequestError('INVALID_REQUEST');
+    this.checkLimit(this.confirmLimit, request, response, 'EMAIL_VERIFICATION_RATE_LIMITED');
+    if (!(await this.auth.confirmEmail(input.data.token).catch(toAuthHttpError))) {
+      throw new RequestError('EMAIL_VERIFICATION_INVALID');
     }
   }
 
@@ -136,6 +171,19 @@ export class AuthController {
     return this.settings.AUTH_ADVERTISE_IMAGES === 'false'
       ? { ...sessionCapabilities, registration, supported_input_kinds: ['CSV'], supported_image_formats: [] }
       : { ...sessionCapabilities, registration };
+  }
+
+  private checkLimit(
+    limit: RegistrationRateLimit,
+    request: Request,
+    response: Response,
+    code: 'REGISTRATION_RATE_LIMITED' | 'EMAIL_VERIFICATION_RATE_LIMITED',
+  ): void {
+    const retryAfter = limit.reserve(request.ip ?? 'unknown');
+    if (retryAfter !== 0) {
+      response.set('Retry-After', String(retryAfter));
+      throw new RequestError(code);
+    }
   }
 
   private requireBrowserOrigin(request: Request): void {

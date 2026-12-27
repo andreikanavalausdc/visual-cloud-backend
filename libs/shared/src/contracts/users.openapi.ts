@@ -1,21 +1,40 @@
 import type { SchemaObject } from '@nestjs/swagger';
 
+import { nullSchema, objectSchema } from '../../../bootstrap/src/openapi-schema';
 import { avatarColor } from './user-profile';
+
+const email: SchemaObject = {
+  type: 'string',
+  format: 'email',
+  maxLength: 254,
+  description: 'Leading and trailing whitespace is removed and the email is lowercased before validation.',
+};
 
 export const credentialsOpenApiSchema: SchemaObject = {
   type: 'object',
   additionalProperties: false,
   required: ['email', 'password'],
   properties: {
-    email: {
-      type: 'string',
-      format: 'email',
-      maxLength: 254,
-      description: 'Leading and trailing whitespace is removed and the email is lowercased before validation.',
-    },
+    email,
     password: { type: 'string', format: 'password', minLength: 1, maxLength: 1024, writeOnly: true },
   },
 };
+
+export const resendVerificationOpenApiSchema = objectSchema({ email });
+export const confirmEmailOpenApiSchema = objectSchema({
+  token: { type: 'string', pattern: '^[A-Za-z0-9_-]{43}$', minLength: 43, maxLength: 43, writeOnly: true },
+});
+
+const tokenDigest: SchemaObject = {
+  type: 'string',
+  pattern: '^[0-9a-f]{64}$',
+  minLength: 64,
+  maxLength: 64,
+  writeOnly: true,
+};
+export const issueVerificationOpenApiSchema = objectSchema({ email, token_hash: tokenDigest });
+export const verificationDigestOpenApiSchema = objectSchema({ token_hash: tokenDigest });
+export const verificationResultOpenApiSchema = objectSchema({ success: { type: 'boolean' } });
 
 export const registrationOpenApiSchema: SchemaObject = {
   type: 'object',
@@ -40,6 +59,11 @@ export const registrationOpenApiSchema: SchemaObject = {
     },
   },
 };
+
+export const internalRegistrationOpenApiSchema = objectSchema({
+  ...registrationOpenApiSchema.properties,
+  token_hash: tokenDigest,
+});
 
 const displayName: SchemaObject = {
   type: 'string',
@@ -76,4 +100,12 @@ export const userReplyOpenApiSchema: SchemaObject = {
   additionalProperties: false,
   required: ['user'],
   properties: { user: { ...publicUserOpenApiSchema, nullable: true } },
+};
+
+export const credentialReplyOpenApiSchema: SchemaObject = {
+  oneOf: [
+    objectSchema({ user: publicUserOpenApiSchema, email_verified: { type: 'boolean', enum: [true] } }),
+    objectSchema({ user: nullSchema, email_verified: { type: 'boolean', enum: [false] } }),
+    objectSchema({ user: nullSchema }),
+  ],
 };

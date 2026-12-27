@@ -3,15 +3,18 @@ import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 
 import { RequestError } from '../../../../../../libs/bootstrap/src/http';
 import { ApiHttpError } from '../../../../../../libs/bootstrap/src/swagger';
-import type { UserReply } from '../../../../../../libs/shared/src/contracts/users.contract';
+import type { CredentialReply, UserReply } from '../../../../../../libs/shared/src/contracts/users.contract';
 import {
   accountId,
   credentialsSchema,
+  internalRegistrationSchema,
+  issueVerificationSchema,
   profileUpdateSchema,
-  registrationSchema,
+  verificationDigestSchema,
 } from '../../../../../../libs/shared/src/contracts/users.contract';
 import { InternalController } from '../../../../../../libs/shared/src/decorators/internal-controller.decorator';
 import {
+  ApiEmailVerification,
   ApiGetActiveProfile,
   ApiRegisterAccount,
   ApiUpdateProfile,
@@ -35,7 +38,7 @@ export class UsersController {
   @Header('Cache-Control', 'no-store')
   @ApiRegisterAccount()
   async register(@Body() payload: unknown): Promise<UserReply> {
-    const input = registrationSchema.safeParse(payload);
+    const input = internalRegistrationSchema.safeParse(payload);
     if (!input.success) {
       throw new RequestError('INVALID_REQUEST');
     }
@@ -46,12 +49,32 @@ export class UsersController {
   @HttpCode(200)
   @Header('Cache-Control', 'no-store')
   @ApiVerifyCredentials()
-  async verifyCredentials(@Body() payload: unknown): Promise<UserReply> {
+  async verifyCredentials(@Body() payload: unknown): Promise<CredentialReply> {
     const input = credentialsSchema.safeParse(payload);
     if (!input.success) {
       throw new RequestError('INVALID_REQUEST');
     }
-    return { user: await this.users.verifyCredentials(input.data) };
+    return this.users.verifyCredentials(input.data);
+  }
+
+  @Post('email-verification/issue')
+  @HttpCode(200)
+  @Header('Cache-Control', 'no-store')
+  @ApiEmailVerification('issue')
+  async issueVerification(@Body() payload: unknown): Promise<{ success: boolean }> {
+    const input = issueVerificationSchema.safeParse(payload);
+    if (!input.success) throw new RequestError('INVALID_REQUEST');
+    return { success: await this.users.issueEmailVerification(input.data.email, input.data.token_hash) };
+  }
+
+  @Post('email-verification/confirm')
+  @HttpCode(200)
+  @Header('Cache-Control', 'no-store')
+  @ApiEmailVerification('confirm')
+  async confirmEmail(@Body() payload: unknown): Promise<{ success: boolean }> {
+    const input = verificationDigestSchema.safeParse(payload);
+    if (!input.success) throw new RequestError('INVALID_REQUEST');
+    return { success: await this.users.confirmEmail(input.data.token_hash) };
   }
 
   @Post(':id/profile')

@@ -15,6 +15,9 @@ export const publicErrors = {
   AUTH_REQUIRED: { status: 401, message: 'Sign in to continue' },
   INVALID_CREDENTIALS: { status: 401, message: 'Email or password is incorrect' },
   ORIGIN_FORBIDDEN: { status: 403, message: 'Request origin is not allowed' },
+  EMAIL_VERIFICATION_REQUIRED: { status: 403, message: 'Verify your email address before signing in' },
+  EMAIL_VERIFICATION_INVALID: { status: 410, message: 'This verification link is invalid or has expired' },
+  EMAIL_VERIFICATION_RATE_LIMITED: { status: 429, message: 'Too many verification attempts. Try again shortly' },
   RESOURCE_UNAVAILABLE: { status: 404, message: 'Resource is unavailable' },
   REGISTRATION_UNAVAILABLE: { status: 409, message: 'Could not register with those details' },
   REGISTRATION_RATE_LIMITED: { status: 429, message: 'Too many registration attempts. Try again shortly' },
@@ -43,7 +46,7 @@ export const publicErrors = {
 type ErrorCode = keyof typeof publicErrors;
 
 export function isRetryableError(code: ErrorCode): boolean {
-  return code === 'SERVICE_UNAVAILABLE' || code === 'REGISTRATION_RATE_LIMITED';
+  return code === 'SERVICE_UNAVAILABLE' || publicErrors[code].status === 429;
 }
 
 interface RequestErrorOptions extends ErrorOptions {

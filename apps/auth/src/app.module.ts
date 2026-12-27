@@ -12,18 +12,24 @@ import type { AuthEnvironment } from './configs/schema.config';
 import { AuthController } from './domain/auth/controllers/auth.controller';
 import { AuthService } from './domain/auth/services/auth.service';
 import { SessionsRepository } from './domain/session/repositories/sessions.repository';
+import type { EmailTransport } from './modules/email/verification-mailer';
+import { VerificationMailer } from './modules/email/verification-mailer';
 import { AUTH_SETTINGS, UsersClient } from './modules/users-client/services/users-client.service';
 
 @Module({})
 class AppModule {}
 
-export async function createAuthApp(config: AuthEnvironment): Promise<NestExpressApplication> {
+export async function createAuthApp(
+  config: AuthEnvironment,
+  transport?: EmailTransport,
+): Promise<NestExpressApplication> {
   const app = await createHttpApp(
     {
       module: AppModule,
       controllers: [AuthController],
       providers: [
         { provide: AUTH_SETTINGS, useValue: config },
+        { provide: VerificationMailer, useFactory: () => new VerificationMailer(config, transport) },
         { provide: DataSource, useFactory: () => authDataSource(config).initialize() },
         DatabaseShutdown,
         AuthService,

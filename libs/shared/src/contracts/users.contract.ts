@@ -25,6 +25,14 @@ export const registrationSchema = credentialsSchema.extend({
 
 export type RegistrationInput = z.infer<typeof registrationSchema>;
 
+export const resendVerificationSchema = z.strictObject({ email: accountEmail });
+export const confirmEmailSchema = z.strictObject({ token: z.string().regex(/^[A-Za-z0-9_-]{43}$/) });
+export const verificationDigestSchema = z.strictObject({ token_hash: z.string().regex(/^[0-9a-f]{64}$/) });
+export const internalRegistrationSchema = registrationSchema.extend(verificationDigestSchema.shape);
+export type InternalRegistration = z.infer<typeof internalRegistrationSchema>;
+export const issueVerificationSchema = verificationDigestSchema.extend({ email: accountEmail });
+export const verificationResultSchema = z.strictObject({ success: z.boolean() });
+
 const displayName = z
   .string()
   .trim()
@@ -53,3 +61,9 @@ export const publicUserSchema = z.strictObject({
 export const userReplySchema = z.strictObject({ user: publicUserSchema.nullable() });
 
 export type UserReply = z.infer<typeof userReplySchema>;
+
+export const credentialReplySchema = z.union([
+  z.strictObject({ user: publicUserSchema, email_verified: z.literal(true) }),
+  z.strictObject({ user: z.null(), email_verified: z.literal(false).optional() }),
+]);
+export type CredentialReply = z.infer<typeof credentialReplySchema>;

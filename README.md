@@ -9,7 +9,7 @@ BE-12 adds static JPEG and PNG processing with sharp. Install optional native de
 
 | Service                                       | Port | Responsibility                                                  |
 | --------------------------------------------- | ---- | --------------------------------------------------------------- |
-| [Auth](apps/auth/src/app.module.ts)           | 3000 | Browser login, session lookup, and logout                       |
+| [Auth](apps/auth/src/app.module.ts)           | 3000 | Email verification, login, sessions and profile changes         |
 | [Users](apps/users/src/app.module.ts)         | 3001 | Account lookup and credential verification                      |
 | [Workflows](apps/workflows/src/app.module.ts) | 3002 | Versioned operation catalog and immutable workflow publication  |
 | [Uploads](apps/uploads/src/app.module.ts)     | 3003 | Verified CSV storage, download, and attempt output registration |
@@ -43,9 +43,9 @@ Run `npm ci` once. The lockfile provides the workspace versions of Nx and PM2. I
 when script execution policy blocks `npm`.
 
 Compose starts one PostgreSQL 17 container on `127.0.0.1:5434`, with separate databases and roles for each application.
-The first startup creates `app.users` and the registration function. The Users role can read that table and call
-the function. The Auth role owns its own database and
-runs the session migration. Workflows, Uploads, and Runs provision their databases and roles from `envs/.env.db`
+The first startup creates the Users tables and functions. The Users role reads `app.users` and can call the
+registration, verification and profile functions. Auth owns its separate database and runs the session
+migrations. Workflows, Uploads, and Runs provision their databases and roles from `envs/.env.db`
 before applying migrations. For an existing volume, add any missing `WORKFLOWS_DB_*`, `UPLOADS_DB_*`, and `RUNS_DB_*`
 settings to your current `envs/.env.db`. Set the same browser `APP_ORIGIN` in Auth, Workflows, Uploads, and Runs. Set
 `AUTH_ORIGIN` to the reachable Auth service origin. Set `UPLOADS_STORAGE_DIR` to a private absolute directory. Use the
@@ -59,7 +59,7 @@ Both switches default to off. Set them in the corresponding service environment 
 The settings are independent of the browser hostname.
 
 - To allow [self-registration](docs/api.md#self-registration), install the Users function first and then set
-  `AUTH_SELF_REGISTRATION=true` in `envs/.env.auth`. The browser still signs in separately.
+  `AUTH_SELF_REGISTRATION=true` in `envs/.env.auth`. All users must verify their email before signing in.
 - To use [adaptive CSV forecasts](docs/runs.md#adaptive-csv-forecasts) with the default local Worker profile,
   deploy Uploads and Runs together and set `RUNS_ADAPTIVE_CSV=true` in `envs/.env.runs`.
   AWS delivery, image workflows and custom profiles retain their existing estimates.
@@ -77,24 +77,42 @@ Users database owner with `USERS_DB_USERNAME` set to the Users service role. Use
 Keep the adjacent [function definition](docker/postgres/users-open-registration.sql) beside the script.
 To disable either feature, set its flag to `false` and restart the corresponding service.
 
-### Upgrading the Users schema for profiles
+### Mandatory email verification and profiles
 
-Fresh Docker volumes install the profile columns and function automatically. For an existing Users database,
-apply this upgrade before starting the new Users build, including when registration is disabled.
+Email verification applies to **all** accounts, including existing users and accounts created by
+`npm run provision:user`. There is no verification switch. `AUTH_SELF_REGISTRATION` only controls creation of
+new accounts. The upgrade revokes existing browser sessions once. It preserves users, profiles and workflows.
+
+The migration sends no messages. Existing users request their first email through the resend endpoint.
+Before upgrading, check that each user, including each test account, has a reachable mailbox. Prepare the
+[confirmation screen](docs/api.md#email-verification) and configure the Auth environment.
+
+- Set `APP_ORIGIN` to the browser origin. Set `AUTH_SES_FROM` to a single email address covered by a verified
+  Amazon SES identity in `AUTH_SES_REGION`. Check [SES sandbox restrictions](https://docs.aws.amazon.com/ses/latest/dg/request-production-access.html)
+  for recipients in that region. Disable link tracking for these messages.
+- Give the Auth runtime [permission to send](https://docs.aws.amazon.com/ses/latest/dg/control-user-access.html)
+  with `ses:SendEmail` for that identity. Auth uses the SDK credential chain. Keep credentials outside the repository.
+- Forward `POST /api/v1/auth/email-verification/resend` and `POST /api/v1/auth/email-verification/confirm` to
+  Auth alongside login and `POST /api/v1/auth/profile`. Serve `/verify-email` from the web app. Preserve the
+  browser Origin and client IP. Keep internal Users endpoints private and disable logging of request bodies.
+
+Fresh Docker volumes install verification and profiles automatically. For an existing database, stop Auth
+and Users before the upgrade. Run the following against the Users database, even if registration is closed.
 
 ```sh
-docker compose --env-file envs/.env.db exec -T postgres sh -c 'psql -X -v ON_ERROR_STOP=1 --single-transaction --username "$POSTGRES_USER" --dbname "$USERS_DB_DATABASE" --file /opt/visual-cloud/postgres/install-profile.sql'
+docker compose --env-file envs/.env.db exec -T postgres sh -c 'psql -X -v ON_ERROR_STOP=1 --single-transaction --username "$POSTGRES_USER" --dbname "$USERS_DB_DATABASE" --file /opt/visual-cloud/postgres/install-email-verification.sql'
 ```
 
-For managed PostgreSQL run [install-profile.sql](docker/postgres/install-profile.sql) with
-`psql -X -v ON_ERROR_STOP=1 --single-transaction` as the Users database owner. Keep
-[users-profile.sql](docker/postgres/users-profile.sql) beside it and set `USERS_DB_USERNAME` to the Users service
-role. Repeating the upgrade preserves profiles. The role receives execution rights on the profile function
-and retains read-only table access.
+For managed PostgreSQL run [install-email-verification.sql](docker/postgres/install-email-verification.sql)
+with `psql -X -v ON_ERROR_STOP=1 --single-transaction` as the Users database owner. Set `USERS_DB_USERNAME`
+to the Users role. Keep the adjacent SQL files together. The installer also refreshes the profile function.
+Repeating it preserves existing verification timestamps and profiles.
 
-Deploy Users and Auth together. Expose `POST /api/v1/auth/profile` through the same reverse proxy as login.
-Keep internal Users routes private. For a code rollback restore both services together and leave the additive
-schema in place. See [profile editing](docs/api.md#profile-editing) for the client contract.
+Apply the Auth migrations before accepting traffic. For local Compose use `npm run migrate:auth`.
+For an existing managed Auth database, run the built `dist/apps/auth/tools/auth/migrate.js` with the Auth
+database environment. Deploy Users and Auth together. The internal registration and credential contracts
+have changed. Rolling back the code cannot restore revoked sessions. Do not reopen traffic on an older
+build that permits unverified sign-in.
 
 ### Foreground with Nx
 
@@ -134,8 +152,9 @@ With the services running, request the Auth session route from a second terminal
 curl -i http://127.0.0.1:3000/api/v1/auth/session
 ```
 
-Fill in `envs/.env.provision` and run `npm run provision:user` to create a test account. Log in through
-Auth Swagger using the exact `APP_ORIGIN`, including the host and port. To execute a CSV run, follow the
+Fill in `envs/.env.provision` and run `npm run provision:user` to create a test account. Request a verification
+message through the resend endpoint and confirm the address before signing in. The CLI sends no mail.
+The integration tests use a fake SES transport and require no SES account. To execute a CSV run, follow the
 [local executor setup](docs/runs.md#runs-api).
 
 ## Swagger
@@ -150,7 +169,7 @@ Start the services with `npm run serve:all` (Nx) or `npm run start:all` (PM2).
 | Uploads   | <http://127.0.0.1:3003/swagger> | <http://127.0.0.1:3003/swagger/json> |
 | Runs      | <http://127.0.0.1:3004/swagger> | <http://127.0.0.1:3004/swagger/json> |
 
-In Auth Swagger, use **Try it out** to call `POST /api/v1/auth/login` with a provisioned account, then call
+In Auth Swagger, use **Try it out** to call `POST /api/v1/auth/login` with a verified account, then call
 `GET /api/v1/auth/session`, `POST /api/v1/auth/logout`, and `GET /api/v1/auth/session` again. Expect
 `200 → 200 → 204 → 401`. The browser stores and sends the HttpOnly cookie. For login and logout, open Swagger
 from the exact `APP_ORIGIN`, including the host and port. The example uses `127.0.0.1`.

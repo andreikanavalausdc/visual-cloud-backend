@@ -33,11 +33,11 @@ export function ApiHttpError(
   }
   return ApiResponse({
     status,
-    ...(code === 'REGISTRATION_RATE_LIMITED'
+    ...(status === 429
       ? {
           headers: {
             'Retry-After': {
-              description: 'Seconds until the next registration window.',
+              description: 'Seconds until the next request window.',
               schema: { type: 'integer', minimum: 1, maximum: 60 },
             },
           },
