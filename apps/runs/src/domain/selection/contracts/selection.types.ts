@@ -1,5 +1,6 @@
 import { z } from 'zod';
 
+import type { CsvShape } from '../../../../../../libs/shared/src/contracts/csv-forecast.contract';
 import type { CreateRunSnapshot } from '../../run/contracts/inputs/create-run.input';
 import type { Operation } from '../../run/contracts/operation.types';
 import { csvCode, operationReference } from '../../run/contracts/operation.types';
@@ -162,6 +163,8 @@ export interface ForecastParams {
   workflowVersionId: string;
   input: UploadSnapshot;
   steps: CreateRunSnapshot['steps'];
+  matchingInputIds?: string[];
+  csvShape?: CsvShape;
 }
 
 export interface SelectRuntimeInput {

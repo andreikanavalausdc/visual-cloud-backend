@@ -416,7 +416,12 @@ await test(
       APP_PORT: 3004,
     };
     async function startRuns(
-      overrides: { AWS_STATE_MACHINE_ARN?: string; AWS_EXECUTOR_TOKEN?: string; UPLOADS_ORIGIN?: string } = {},
+      overrides: {
+        RUNS_ADAPTIVE_CSV?: 'true' | 'false';
+        AWS_STATE_MACHINE_ARN?: string;
+        AWS_EXECUTOR_TOKEN?: string;
+        UPLOADS_ORIGIN?: string;
+      } = {},
     ) {
       const app = await runsApp.createRunsApp({ ...settings, ...overrides });
       apps.add(app);
@@ -763,6 +768,55 @@ await test(
     assert.equal(dispatched.length, 4);
     assert.equal(new Set(dispatched).size, 4);
     assert.equal(await outputBytes(success), 'item,amount\nB,15\nC,25\n');
+
+    await t.test(
+      'adaptive CSV uses verified repeat uploads and recommends a priority at the final Worker time',
+      async () => {
+        const adaptive = await startRuns({ RUNS_ADAPTIVE_CSV: 'true' });
+        const estimate = async (versionId: string, uploadId: string) => {
+          const response = await fetch(adaptive.origin + '/api/v1/workflow-versions/' + versionId + '/forecasts', {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({ input_upload_id: uploadId }),
+          });
+          assert.equal(response.status, 201);
+          const body: unknown = await response.json();
+          assert.doesNotMatch(JSON.stringify(body), /workerCalibration|matching_input_ids|csv_shape/);
+          return forecastFields.extend({ accounting_scope: z.string() }).parse(body);
+        };
+        try {
+          const repeated = await upload('item,price\nA,5\nB,15\nC,25\n');
+          assert.notEqual(repeated, inputId);
+          const exact = await estimate(version.version.id, repeated);
+          assert.match(exact.accounting_scope, /Local Worker time/);
+          assert.ok(success.measurements?.end_to_end_ms);
+          for (const a of exact.alternatives) {
+            assert.equal(a.predicted_ms, success.measurements.end_to_end_ms);
+            assert.match(a.uncertainty_note ?? '', /One matching run/);
+          }
+          const changed = await estimate(newer.version.id, repeated);
+          assert.match(changed.alternatives[0]?.uncertainty_note ?? '', /Adaptive estimate/);
+
+          // A 2,000,000-byte input falls within the measured bounds of all four steps.
+          const large = await upload('item,price\nA0000,15\n' + '1234567890123456,15\n'.repeat(99_999));
+          const firstEstimate = await estimate(version.version.id, large);
+          assert.deepEqual(
+            firstEstimate.alternatives.map((a) => a.predicted_cost),
+            ['0.000051204', '0.000083680', '0.000031613'],
+          );
+          assert.equal(new Set(firstEstimate.alternatives.map((a) => a.predicted_ms)).size, 1);
+          assert.equal(firstEstimate.recommended_priority, 'CHEAPEST');
+          assert.equal(firstEstimate.recommendation_reason, 'Lowest modeled cost at the same estimated time.');
+          assert.equal(
+            (await json(await preview(version.version.id, large), 201, forecastSet)).cost_model_id,
+            forecast.cost_model_id,
+          );
+        } finally {
+          await adaptive.app.close();
+          apps.delete(adaptive.app);
+        }
+      },
+    );
 
     await t.test('replays missed snapshots after restart and scopes events and downloads to the owner', async () => {
       for (const path of ['workflows/' + version.workflow.id, 'workflow-versions/' + version.version.id]) {

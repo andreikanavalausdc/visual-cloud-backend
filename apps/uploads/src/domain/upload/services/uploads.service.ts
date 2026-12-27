@@ -3,12 +3,14 @@ import { extname } from 'node:path';
 
 import { Injectable } from '@nestjs/common';
 
+import type { CsvForecastMetadata } from '../../../../../../libs/shared/src/contracts/csv-forecast.contract';
 import { FileStorageService } from '../../../modules/file-storage/services/file-storage.service';
 import { maxUploadBytes } from '../constants/upload.constants';
 import type { RegisterUploadInput } from '../contracts/inputs/register-upload.input';
 import type { OwnerUploadParams, UploadRequestParams } from '../contracts/params/upload.params';
 import type { Upload } from '../entities/upload.schema';
 import { UploadError } from '../exceptions/upload.error';
+import { csvShape } from '../helpers/csv-shape.helper';
 import { validateCsv } from '../helpers/validate-csv.helper';
 import { validateImage } from '../helpers/validate-image.helper';
 import { UploadsRepository } from '../repositories/uploads.repository';
@@ -89,12 +91,16 @@ export class UploadsService {
     return (await this.requireAvailable(await this.repository.findByRequest(params))).upload;
   }
 
-  async getRunInput(params: OwnerUploadParams): Promise<Upload> {
-    const upload = await this.repository.findById(params);
-    if (upload?.sourceAttemptId) {
-      throw new UploadError('RESOURCE_UNAVAILABLE');
-    }
-    return (await this.requireAvailable(upload)).upload;
+  async getRunInput(
+    params: OwnerUploadParams,
+    history = false,
+  ): Promise<{ upload: Upload; metadata?: CsvForecastMetadata }> {
+    const input = await this.repository.findById(params);
+    if (input?.sourceAttemptId) throw new UploadError('RESOURCE_UNAVAILABLE');
+    const { upload, content } = await this.requireAvailable(input);
+    if (!history || upload.mediaKind !== 'CSV') return { upload };
+    const matches = await this.repository.matchingCsvInputs(upload);
+    return { upload, metadata: { matching_input_ids: matches, csv_shape: csvShape(content) } };
   }
 
   async getAttemptOutput(params: { ownerId: string; attemptId: string }): Promise<Upload> {

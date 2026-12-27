@@ -43,7 +43,8 @@ Run `npm ci` once. The lockfile provides the workspace versions of Nx and PM2. I
 when script execution policy blocks `npm`.
 
 Compose starts one PostgreSQL 17 container on `127.0.0.1:5434`, with separate databases and roles for each application.
-The first startup creates `app.users`. The Users role can read that table. The Auth role owns its own database and
+The first startup creates `app.users` and the registration function. The Users role can read that table and call
+the function. The Auth role owns its own database and
 runs the session migration. Workflows, Uploads, and Runs provision their databases and roles from `envs/.env.db`
 before applying migrations. For an existing volume, add any missing `WORKFLOWS_DB_*`, `UPLOADS_DB_*`, and `RUNS_DB_*`
 settings to your current `envs/.env.db`. Set the same browser `APP_ORIGIN` in Auth, Workflows, Uploads, and Runs. Set
@@ -51,6 +52,30 @@ settings to your current `envs/.env.db`. Set the same browser `APP_ORIGIN` in Au
 token command above to generate `UPLOADS_INTERNAL_TOKEN` for Uploads, Runs, and the local executor. Generate a separate
 `LOCAL_EXECUTOR_TOKEN` for Runs and the local executor.
 `npm run docker:down` stops the container and preserves the named volume.
+
+### Optional registration and adaptive CSV forecasts
+
+Both switches default to off. Set them in the corresponding service environment and restart the service.
+The settings are independent of the browser hostname.
+
+- To allow [self-registration](docs/api.md#self-registration), install the Users function first and then set
+  `AUTH_SELF_REGISTRATION=true` in `envs/.env.auth`. The browser still signs in separately.
+- To use [adaptive CSV forecasts](docs/runs.md#adaptive-csv-forecasts) with the default local Worker profile,
+  deploy Uploads and Runs together and set `RUNS_ADAPTIVE_CSV=true` in `envs/.env.runs`.
+  AWS delivery, image workflows and custom profiles retain their existing estimates.
+
+A fresh Compose volume installs the registration function during initialization. For an existing Compose volume,
+start PostgreSQL, then run this command from the backend root. It updates the function and grants in a single
+transaction. It is safe to repeat and preserves all users. Keep the existing volume.
+
+```sh
+docker compose --env-file envs/.env.db exec -T postgres sh -c 'psql -X -v ON_ERROR_STOP=1 --single-transaction --username "$POSTGRES_USER" --dbname "$USERS_DB_DATABASE" --file /opt/visual-cloud/postgres/install-registration.sql'
+```
+
+For a managed PostgreSQL instance run the same [psql script](docker/postgres/install-registration.sql) as the
+Users database owner with `USERS_DB_USERNAME` set to the Users service role. Use `-X -v ON_ERROR_STOP=1 --single-transaction`.
+Keep the adjacent [function definition](docker/postgres/users-open-registration.sql) beside the script.
+To disable either feature, set its flag to `false` and restart the corresponding service.
 
 ### Foreground with Nx
 
