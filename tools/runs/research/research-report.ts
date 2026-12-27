@@ -95,6 +95,7 @@ function summarize(plan: Plan, condition: Condition, trials: Map<string, Trial>)
   const costs = comparable.flatMap(({ snapshot }) => snapshot?.measurements?.modeled_cost ?? []);
   const succeeded = observations.filter(({ snapshot }) => snapshot?.run.status === 'SUCCEEDED').length;
   const failed = observations.filter(({ snapshot }) => snapshot?.run.status === 'FAILED').length;
+  const cancelled = observations.filter(({ snapshot }) => snapshot?.run.status === 'CANCELLED').length;
   return {
     ...condition,
     availability: condition.exclusion ? 'INELIGIBLE' : attempted.length ? 'STARTED' : 'NOT_STARTED',
@@ -102,7 +103,8 @@ function summarize(plan: Plan, condition: Condition, trials: Map<string, Trial>)
     trialsTotal: attempted.length,
     succeeded,
     failed,
-    unfinished: attempted.length - succeeded - failed,
+    cancelled,
+    unfinished: attempted.length - succeeded - failed - cancelled,
     withoutRun: attempted.filter((trial) => acceptedRunId(trial) === null).length,
     interruptedGroupSubmissions: attempted.filter(({ stoppedSubmission }) => stoppedSubmission === 'INTERRUPTED_GROUP')
       .length,
@@ -159,7 +161,8 @@ export function buildReport(
       excluded: evaluation.filter(({ exclusion }) => exclusion !== null).length,
       withTrialRecords: evaluation.filter(({ trialsTotal }) => trialsTotal > 0).length,
       notStarted: evaluation.filter(({ availability }) => availability === 'NOT_STARTED').length,
-      withTerminalOutcomes: evaluation.filter(({ succeeded, failed }) => succeeded + failed > 0).length,
+      withTerminalOutcomes: evaluation.filter(({ succeeded, failed, cancelled }) => succeeded + failed + cancelled > 0)
+        .length,
     },
     evaluation,
     calibration,
@@ -235,11 +238,11 @@ export function renderReport(report: Report): string {
       '',
       '## ' + title,
       '',
-      '| Volume | Arrival | Mode | Trials / planned | Correct | Failed | Unfinished | Median ms (n) | Mean cost (n) | Fallback runs | Status |',
-      '| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |',
+      '| Volume | Arrival | Mode | Trials / planned | Correct | Failed | Cancelled | Unfinished | Median ms (n) | Mean cost (n) | Fallback runs | Status |',
+      '| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |',
       ...rows.map(
         (row) =>
-          `| ${row.volume} | ${row.arrival} | ${row.mode} | ${row.trialsTotal} / ${row.plannedTrials} | ${row.verifiedCorrect} | ${row.failed} | ${row.unfinished} | ${row.medianEndToEndMs ?? '—'} (${row.timeSampleCount}) | ${row.meanModeledCost ?? '—'} (${row.costSampleCount}) | ${row.fallbackRuns} | ${row.exclusion ?? row.availability} |`,
+          `| ${row.volume} | ${row.arrival} | ${row.mode} | ${row.trialsTotal} / ${row.plannedTrials} | ${row.verifiedCorrect} | ${row.failed} | ${row.cancelled} | ${row.unfinished} | ${row.medianEndToEndMs ?? '—'} (${row.timeSampleCount}) | ${row.meanModeledCost ?? '—'} (${row.costSampleCount}) | ${row.fallbackRuns} | ${row.exclusion ?? row.availability} |`,
       ),
     );
   }

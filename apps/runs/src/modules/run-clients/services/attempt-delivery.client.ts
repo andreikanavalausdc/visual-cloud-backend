@@ -3,7 +3,7 @@ import { z } from 'zod';
 
 import type { RunsEnvironment } from '../../../configs/schema.config';
 import { RUNS_SETTINGS } from '../../../configs/schema.config';
-import type { ClaimedAttempt, CompletedAttempt } from '../../../domain/run/contracts/attempt.types';
+import type { CompletedAttempt } from '../../../domain/run/contracts/attempt.types';
 import { attemptErrorCode } from '../../../domain/run/contracts/attempt.types';
 import type { DispatchableAttempt } from '../../../domain/run/contracts/attempt-dispatch.types';
 import { mapAttemptJobSourceToDispatch } from '../../../domain/run/helpers/map-attempt-job-source-to-dispatch.helper';
@@ -13,6 +13,7 @@ import { UploadsClient } from './uploads.client';
 
 const resultEnvelope = { attempt_id: z.uuid(), contract_version: z.literal(1) };
 const attemptResult = z.discriminatedUnion('outcome', [
+  z.strictObject({ ...resultEnvelope, outcome: z.literal('CANCELLED') }),
   z.object({ ...resultEnvelope, outcome: z.literal('SUCCEEDED'), output: z.object({ upload_id: z.uuid() }) }),
   z.object({ ...resultEnvelope, outcome: z.literal('FAILED'), error: z.object({ code: attemptErrorCode }) }),
 ]);
@@ -96,6 +97,9 @@ export class AttemptDeliveryClient {
     }
     const remaining = attempt.deliveryDeadline.getTime() - Date.now();
     if (remaining <= 0) return localTimeout;
+    // A lost local reply cannot prove that the previous executor stopped.
+    // Keep checking for a committed upload, without dispatching more work.
+    if (attempt.cancelRequested) return null;
     return this.executeLocalAttempt(attempt, Math.min(12_000, remaining));
   }
 
@@ -118,6 +122,7 @@ export class AttemptDeliveryClient {
         attemptId: attempt.id,
         stateMachineArn,
         environment: attempt.runtimeEnvironment,
+        observeOnly: attempt.cancelRequested,
         deadline,
       })
       .catch((error: unknown) => {
@@ -147,6 +152,14 @@ export class AttemptDeliveryClient {
     try {
       const payload: unknown = JSON.parse(execution.output);
       const result = attemptResult.safeParse(payload);
+      if (
+        result.success &&
+        result.data.attempt_id === attempt.id &&
+        result.data.outcome === 'CANCELLED' &&
+        attempt.cancellationEnabled
+      ) {
+        return { outcome: 'CANCELLED' };
+      }
       if (result.success && result.data.attempt_id === attempt.id && result.data.outcome === 'FAILED') {
         const code = result.data.error.code;
         return { outcome: 'FAILED', code, message: safeErrors[code] };
@@ -157,7 +170,7 @@ export class AttemptDeliveryClient {
     return awsEnvironmentFailure;
   }
 
-  private async executeLocalAttempt(attempt: ClaimedAttempt, timeoutMs: number): Promise<CompletedAttempt> {
+  private async executeLocalAttempt(attempt: DispatchableAttempt, timeoutMs: number): Promise<CompletedAttempt> {
     const response = await fetch(this.settings.LOCAL_EXECUTOR_ORIGIN + '/internal/v1/attempts', {
       method: 'POST',
       redirect: 'error',
@@ -181,6 +194,13 @@ export class AttemptDeliveryClient {
     const result = attemptResult.parse(payload);
     if (result.attempt_id !== attempt.id) {
       throw new Error('Unexpected local attempt result');
+    }
+    if (result.outcome === 'CANCELLED') {
+      if (!attempt.cancellationEnabled) throw new Error('Unexpected local cancellation');
+      // A first dispatch has no earlier executor that could have published an output.
+      if (!attempt.wasClaimed) return { outcome: 'CANCELLED' };
+      const committed = await this.uploads.readAttemptOutput(attempt);
+      return committed ? { outcome: 'SUCCEEDED', output: committed } : { outcome: 'CANCELLED' };
     }
     if (result.outcome === 'FAILED') {
       return { outcome: 'FAILED', code: result.error.code, message: safeErrors[result.error.code] };

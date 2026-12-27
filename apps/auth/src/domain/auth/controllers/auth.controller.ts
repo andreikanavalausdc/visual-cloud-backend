@@ -215,10 +215,14 @@ export class AuthController {
   }
 
   private capabilities(): SessionRTO['capabilities'] {
-    const registration = this.registration().enabled;
+    const features = {
+      ...sessionCapabilities,
+      registration: this.registration().enabled,
+      cancellation: this.settings.RUNS_CANCELLATION === 'true',
+    };
     return this.settings.AUTH_ADVERTISE_IMAGES === 'false'
-      ? { ...sessionCapabilities, registration, supported_input_kinds: ['CSV'], supported_image_formats: [] }
-      : { ...sessionCapabilities, registration };
+      ? { ...features, supported_input_kinds: ['CSV'], supported_image_formats: [] }
+      : features;
   }
 
   private checkLimit(

@@ -23,6 +23,9 @@ export const storedRunSnapshot = acceptedRun.extend({
   policyVersionId: z.uuid().nullable(),
   startedAt: snapshotDate.nullable(),
   finishedAt: snapshotDate.nullable(),
+  // Snapshots stored before cancellation support must remain replayable.
+  cancelRequestedAt: snapshotDate.nullable().default(null),
+  cancellationEnabled: z.boolean().default(false),
   errorCode: z.string().nullable(),
   safeErrorMessage: z.string().nullable(),
   workflow: workflowSnapshot,

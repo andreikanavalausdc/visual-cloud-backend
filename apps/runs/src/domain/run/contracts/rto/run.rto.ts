@@ -1,4 +1,5 @@
 import type { AcceptedRun, RunSnapshot } from '../run-snapshot.schema';
+import type { activeRunStatuses } from '../run-status.types';
 import type { WorkflowSnapshot } from '../source-snapshots';
 import type { RunMeasurementsRTO } from './run-measurements.rto';
 import type { RunUploadRTO } from './run-upload.rto';
@@ -10,6 +11,12 @@ export interface AcceptedRunRTO {
   input_upload_id: string;
   priority: AcceptedRun['priority'];
   accepted_at: string;
+}
+
+export interface CancellationRequestedRTO {
+  run_id: string;
+  status: (typeof activeRunStatuses)[number];
+  cancel_requested_at: string;
 }
 
 export interface RunOutputRTO {
@@ -27,7 +34,7 @@ export interface RunSnapshotRTO {
     finished_at: string | null;
     error_code: string | null;
     safe_error_message: string | null;
-    cancel_requested_at: null;
+    cancel_requested_at: string | null;
   };
   workflow: WorkflowSnapshot;
   input: RunUploadRTO;
@@ -42,5 +49,5 @@ export interface RunSnapshotRTO {
   results: RunOutputRTO[];
   intermediate_files: RunOutputRTO[];
   measurements: RunMeasurementsRTO | null;
-  capabilities: { can_cancel: false; can_run_again: true };
+  capabilities: { can_cancel: boolean; can_run_again: true };
 }

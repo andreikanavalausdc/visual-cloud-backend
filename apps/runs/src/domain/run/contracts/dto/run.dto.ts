@@ -13,6 +13,8 @@ export const createRunDTO = z.strictObject({
 
 export const forecastDTO = z.strictObject({ input_upload_id: resourceId });
 
+export const cancelRunDTO = z.strictObject({}).optional();
+
 export const eventRevisionDTO = z
   .string()
   .regex(/^(0|[1-9][0-9]{0,9})$/)

@@ -23,6 +23,7 @@ export class RunExecutionService {
     input: CreateRunInput,
     snapshot: CreateRunSnapshot,
     stateMachineArn?: string,
+    cancellationEnabled = false,
   ): Promise<{ run: AcceptedRun; created: boolean }> {
     return this.repository.transaction(async (manager) => {
       const existing = await this.repository.findByRequestForUpdate(manager, input);
@@ -31,7 +32,14 @@ export class RunExecutionService {
       }
 
       const profile = await this.selection.resolveLaunchProfile(manager, input);
-      const { run, first } = await this.repository.insertRun(manager, input, snapshot, profile.id, stateMachineArn);
+      const { run, first } = await this.repository.insertRun(
+        manager,
+        input,
+        snapshot,
+        profile.id,
+        stateMachineArn,
+        cancellationEnabled,
+      );
       const failed = await this.prepareBlock(manager, {
         runId: run.id,
         executionId: first.id,
@@ -61,7 +69,9 @@ export class RunExecutionService {
         return;
       }
 
-      if (result.outcome === 'FAILED') {
+      if (result.outcome === 'CANCELLED') {
+        await this.repository.markCancelled(manager, attempt.runId);
+      } else if (result.outcome === 'FAILED') {
         await this.repository.failRun(manager, attempt, result);
       } else {
         await this.advanceRun(manager, attempt, result.output, outputDelimiter);
@@ -79,6 +89,10 @@ export class RunExecutionService {
     const next = await this.repository.findNextExecution(manager, attempt);
     if (!next) {
       await this.repository.markSucceeded(manager, attempt.runId);
+      return;
+    }
+    if (next.cancellationRequested) {
+      await this.repository.markCancelled(manager, attempt.runId);
       return;
     }
 

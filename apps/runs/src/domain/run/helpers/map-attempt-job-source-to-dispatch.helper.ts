@@ -2,6 +2,7 @@ import type { AttemptJobSource } from '../contracts/attempt-dispatch.types';
 import type { CsvDelimiter, Operation } from '../contracts/operation.types';
 
 interface AttemptDispatch {
+  cancellation?: true;
   owner_id: string;
   job: {
     contract_version: 1;
@@ -17,6 +18,7 @@ export function mapAttemptJobSourceToDispatch(attempt: AttemptJobSource): Attemp
   if (operation.input_kind !== 'IMAGE' && !inputDelimiter) throw new Error('Missing CSV input delimiter');
   return {
     owner_id: attempt.ownerId,
+    ...(attempt.cancellationEnabled && { cancellation: true }),
     job: {
       contract_version: 1,
       attempt_id: attempt.id,

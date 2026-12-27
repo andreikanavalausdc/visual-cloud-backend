@@ -7,7 +7,7 @@ import { z } from 'zod';
 
 import type { RuntimeEnvironment } from '../../selection/contracts/selection.types';
 import type { ClaimedAttempt, CompletedAttempt } from '../contracts/attempt.types';
-import type { AttemptJobSource, ClaimAwsAttemptInput, DispatchableAttempt } from '../contracts/attempt-dispatch.types';
+import type { AwsAttemptClaim, ClaimAwsAttemptInput, DispatchableAttempt } from '../contracts/attempt-dispatch.types';
 import {
   attemptJobSource,
   awsAttemptWindowSeconds,
@@ -41,6 +41,7 @@ const nextExecution = z
     operation,
     priority: runPriority,
     profileId: z.uuid().nullable(),
+    cancellationRequested: z.boolean(),
   })
   .array();
 const leaseMilliseconds = 20_000;
@@ -81,11 +82,13 @@ export class RunsRepository {
     snapshot: CreateRunSnapshot,
     profileId: string,
     stateMachineArn: string | undefined,
+    cancellationEnabled = false,
   ): Promise<{ run: AcceptedRun; first: { id: string; operation: Operation } }> {
     const rows: unknown = await manager.query(
       `INSERT INTO app.runs (id, owner_id, workflow_version_id, input_upload_id, request_key, priority,
-                            workflow_snapshot, input_snapshot, selection_profile_id, forecast_id, aws_state_machine_arn)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+                            workflow_snapshot, input_snapshot, selection_profile_id, forecast_id, aws_state_machine_arn,
+                            cancellation_enabled)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
        RETURNING ${acceptedColumns}`,
       [
         randomUUID(),
@@ -99,6 +102,7 @@ export class RunsRepository {
         profileId,
         input.forecastId ?? null,
         stateMachineArn ?? null,
+        cancellationEnabled,
       ],
     );
     const [run] = acceptedRun.array().parse(rows);
@@ -129,6 +133,41 @@ export class RunsRepository {
     return this.database.transaction('REPEATABLE READ', (manager) => this.readSnapshot(manager, params));
   }
 
+  requestCancellation(params: RunParams): Promise<RunSnapshot | null> {
+    return this.database.transaction(async (manager) => {
+      // Delivery locks the outbox before the run. The request only needs the run lock.
+      const rows: unknown = await manager.query(
+        `SELECT status IN ('ACCEPTED','RUNNING') AND cancel_requested_at IS NULL AS available
+         FROM app.runs WHERE id = $1 AND owner_id = $2 AND cancellation_enabled FOR UPDATE`,
+        [params.id, params.ownerId],
+      );
+      const [run] = z.object({ available: z.boolean() }).array().parse(rows);
+      if (!run) return null;
+      if (!run.available) return this.readSnapshot(manager, params);
+
+      await manager.query(
+        'UPDATE app.runs SET cancel_requested_at = clock_timestamp(), revision = revision + 1 WHERE id = $1',
+        [params.id],
+      );
+      return this.recordSnapshot(manager, params.id);
+    });
+  }
+
+  async cancellationRequested(attemptId: string, environment: RuntimeEnvironment | 'LOCAL'): Promise<boolean | null> {
+    const rows: unknown = await this.database.query(
+      `SELECT run.cancel_requested_at IS NOT NULL AS requested
+       FROM app.task_attempts AS attempt
+       JOIN app.node_executions AS node ON node.id = attempt.execution_id
+       JOIN app.runs AS run ON run.id = node.run_id
+       WHERE attempt.id = $1 AND attempt.status = 'RUNNING' AND run.status = 'RUNNING' AND run.cancellation_enabled
+         AND (($2::text = 'LOCAL' AND run.aws_state_machine_arn IS NULL)
+           OR (run.aws_state_machine_arn IS NOT NULL AND attempt.runtime_environment = $2
+               AND attempt.aws_claimed_at IS NOT NULL))`,
+      [attemptId, environment],
+    );
+    return z.object({ requested: z.boolean() }).array().parse(rows)[0]?.requested ?? null;
+  }
+
   async listSnapshotEvents(params: RunEventsParams): Promise<RunSnapshot[]> {
     const rows: unknown = await this.database.query(
       `SELECT event.snapshot FROM app.run_snapshot_events AS event
@@ -150,6 +189,7 @@ export class RunsRepository {
   ): Promise<RunSnapshot | null> {
     const rows: unknown = await manager.query(
       `SELECT ${acceptedColumns}, revision, started_at AS "startedAt", finished_at AS "finishedAt",
+              cancellation_enabled AS "cancellationEnabled", cancel_requested_at AS "cancelRequestedAt",
               error_code AS "errorCode", safe_error_message AS "safeErrorMessage",
               workflow_snapshot AS workflow, input_snapshot AS input,
               (SELECT measurement FROM app.run_measurements WHERE run_id = app.runs.id) AS measurements,
@@ -182,7 +222,7 @@ export class RunsRepository {
     };
   }
 
-  async recordSnapshot(manager: EntityManager, id: string): Promise<void> {
+  async recordSnapshot(manager: EntityManager, id: string): Promise<RunSnapshot> {
     const snapshot = await this.readSnapshot(manager, { id });
     if (!snapshot) {
       throw new Error('Cannot record a snapshot for a missing run');
@@ -192,6 +232,7 @@ export class RunsRepository {
       snapshot.run.revision,
       snapshot,
     ]);
+    return snapshot;
   }
 
   findNode(params: RunNodeParams): Promise<RunNode | null> {
@@ -282,32 +323,43 @@ export class RunsRepository {
 
   claimAttempt(): Promise<DispatchableAttempt | null> {
     return this.database.transaction(async (manager) => {
+      const pending: unknown = await manager.query(
+        `SELECT attempt_id AS id FROM app.run_outbox
+         WHERE delivered_at IS NULL AND available_at <= NOW()
+         ORDER BY available_at, attempt_id LIMIT 1 FOR UPDATE SKIP LOCKED`,
+      );
+      const [job] = idRow.parse(pending);
+      if (!job) return null;
+
+      // Re-read the run under lock after acquiring the lease row. A request may have
+      // committed while this delivery was waiting, including on a recovered lease.
       const rows: unknown = await manager.query(
         `SELECT attempt.id, node.id AS "executionId", node.run_id AS "runId", run.owner_id AS "ownerId",
                 attempt.input_upload_id AS "inputUploadId", attempt.input_delimiter AS "inputDelimiter",
                 node.operation, node.position, (attempt.started_at IS NOT NULL) AS "wasClaimed",
                 run.aws_state_machine_arn AS "stateMachineArn", attempt.runtime_environment AS "runtimeEnvironment",
+                run.cancellation_enabled AS "cancellationEnabled", run.cancel_requested_at IS NOT NULL AS "cancelRequested",
                 CASE WHEN attempt.input_kind = 'IMAGE' THEN
                   CASE WHEN node.position = 0 THEN run.input_snapshot ELSE upstream_attempt.output END
                 END AS "imageInput",
                 COALESCE(attempt.started_at, NOW()) +
                   (CASE WHEN run.aws_state_machine_arn IS NULL THEN $2::int ELSE $1::int END)
                   * INTERVAL '1 second' AS "deliveryDeadline"
-         FROM app.run_outbox AS outbox
-         JOIN app.task_attempts AS attempt ON attempt.id = outbox.attempt_id
+         FROM app.task_attempts AS attempt
          JOIN app.node_executions AS node ON node.id = attempt.execution_id
          JOIN app.runs AS run ON run.id = node.run_id
          LEFT JOIN app.node_executions AS upstream
            ON attempt.input_kind = 'IMAGE' AND upstream.run_id = run.id AND upstream.position = node.position - 1
          LEFT JOIN app.task_attempts AS upstream_attempt ON upstream_attempt.execution_id = upstream.id
-         WHERE outbox.delivered_at IS NULL AND outbox.available_at <= NOW()
-         ORDER BY outbox.available_at, outbox.attempt_id
-         LIMIT 1 FOR UPDATE OF outbox SKIP LOCKED`,
-        [awsAttemptWindowSeconds, localAttemptWindowSeconds],
+         WHERE attempt.id = $3 FOR UPDATE OF run`,
+        [awsAttemptWindowSeconds, localAttemptWindowSeconds, job.id],
       );
       const [attempt] = dispatchableAttempt.array().parse(rows);
       if (!attempt) {
         return null;
+      }
+      if (attempt.cancelRequested && (!attempt.wasClaimed || attempt.stateMachineArn)) {
+        if (await this.cancelUndispatchedAttempt(manager, attempt)) return null;
       }
 
       const leaseToken = randomUUID();
@@ -316,7 +368,8 @@ export class RunsRepository {
          WHERE attempt_id = $1`,
         [attempt.id, leaseToken, leaseMilliseconds],
       );
-      if (attempt.stateMachineArn && attempt.wasClaimed) {
+      if (attempt.wasClaimed && (attempt.stateMachineArn || attempt.cancelRequested)) {
+        // An observation-only poll does not restart the attempt or change its revision.
         return { ...attempt, leaseToken };
       }
       await manager.query(
@@ -336,7 +389,36 @@ export class RunsRepository {
     });
   }
 
-  claimAwsAttempt(input: ClaimAwsAttemptInput): Promise<AttemptJobSource | null> {
+  private async cancelUndispatchedAttempt(
+    manager: EntityManager,
+    attempt: z.infer<typeof dispatchableAttempt>,
+  ): Promise<boolean> {
+    // An AWS delivery may have started its state machine but not yet handed
+    // the job to a runtime. Once claimed, only the executor can report its outcome.
+    const rows: unknown = await manager.query(
+      `WITH cancelled AS (
+         UPDATE app.task_attempts SET status = 'CANCELLED', finished_at = clock_timestamp()
+         WHERE id = $1 AND aws_claimed_at IS NULL AND (started_at IS NULL OR $2::boolean)
+         RETURNING id
+       ) SELECT id FROM cancelled`,
+      [attempt.id, attempt.stateMachineArn !== null],
+    );
+    if (!idRow.parse(rows).length) return false;
+    await manager.query(
+      `UPDATE app.run_outbox SET lease_token = NULL, delivered_at = clock_timestamp() WHERE attempt_id = $1`,
+      [attempt.id],
+    );
+    await manager.query(
+      `UPDATE app.node_executions SET status = 'CANCELLED', status_reason = 'RUN_CANCELLED'
+       WHERE id = $1 AND status = 'RUNNING'`,
+      [attempt.executionId],
+    );
+    await this.markCancelled(manager, attempt.runId);
+    await this.refreshMeasurementsAndRecordSnapshot(manager, attempt.runId);
+    return true;
+  }
+
+  claimAwsAttempt(input: ClaimAwsAttemptInput): Promise<AwsAttemptClaim> {
     return this.database.transaction(async (manager) => {
       if (input.environment === 'WORKER') {
         const pools: unknown = await manager.query(
@@ -359,22 +441,46 @@ export class RunsRepository {
   private async claimAwsAttemptInTransaction(
     manager: EntityManager,
     input: ClaimAwsAttemptInput,
-  ): Promise<AttemptJobSource | null> {
+  ): Promise<AwsAttemptClaim> {
     const rows: unknown = await manager.query(
-      `WITH claimed AS (
+      `WITH available AS (
+         SELECT run.owner_id, run.cancellation_enabled, node.operation
+         FROM app.runs AS run
+         JOIN app.node_executions AS node ON node.run_id = run.id
+         JOIN app.task_attempts AS job ON job.execution_id = node.id
+         WHERE job.id = $1 AND run.aws_state_machine_arn IS NOT NULL AND run.status = 'RUNNING'
+           AND run.cancel_requested_at IS NULL
+         FOR UPDATE OF run
+       ), claimed AS (
          UPDATE app.task_attempts AS attempt SET aws_claimed_at = clock_timestamp()
-         FROM app.node_executions AS node, app.runs AS run
+         FROM available
          WHERE attempt.id = $1 AND attempt.runtime_environment = $2
-           AND node.id = attempt.execution_id AND run.id = node.run_id AND run.aws_state_machine_arn IS NOT NULL
            AND attempt.status = 'RUNNING' AND attempt.aws_claimed_at IS NULL
            AND attempt.started_at + $3 * INTERVAL '1 second' > clock_timestamp()
-         RETURNING attempt.id, run.owner_id AS "ownerId", attempt.input_upload_id AS "inputUploadId",
-                   attempt.input_delimiter AS "inputDelimiter", node.operation
+         RETURNING attempt.id, available.owner_id AS "ownerId", attempt.input_upload_id AS "inputUploadId",
+                   attempt.input_delimiter AS "inputDelimiter", available.operation,
+                   available.cancellation_enabled AS "cancellationEnabled"
        )
        SELECT * FROM claimed`,
       [input.id, input.environment, awsAttemptWindowSeconds],
     );
-    return attemptJobSource.array().parse(rows)[0] ?? null;
+    const [claimed] = attemptJobSource.array().parse(rows);
+    if (!claimed) {
+      // Only a never-claimed job can safely close a waiting task on behalf of the executor.
+      // A duplicate must leave the original task token alone, even during cancellation.
+      const cancelled: unknown = await manager.query(
+        `SELECT attempt.id FROM app.task_attempts AS attempt
+         JOIN app.node_executions AS node ON node.id = attempt.execution_id
+         JOIN app.runs AS run ON run.id = node.run_id
+         WHERE attempt.id = $1 AND attempt.runtime_environment = $2 AND run.aws_state_machine_arn IS NOT NULL
+           AND run.cancel_requested_at IS NOT NULL AND attempt.aws_claimed_at IS NULL
+           AND attempt.status IN ('RUNNING', 'CANCELLED')`,
+        [input.id, input.environment],
+      );
+      return idRow.parse(cancelled).length ? 'CANCELLED' : null;
+    }
+    const { cancellationEnabled, ...job } = claimed;
+    return cancellationEnabled ? claimed : job;
   }
 
   async deferAttempt(attempt: ClaimedAttempt): Promise<void> {
@@ -412,7 +518,13 @@ export class RunsRepository {
       return false;
     }
 
-    await manager.query('SELECT id FROM app.runs WHERE id = $1 FOR UPDATE', [attempt.runId]);
+    const rows: unknown = await manager.query(
+      'SELECT cancel_requested_at IS NOT NULL AS requested FROM app.runs WHERE id = $1 FOR UPDATE',
+      [attempt.runId],
+    );
+    if (result.outcome === 'CANCELLED' && !z.object({ requested: z.boolean() }).array().parse(rows)[0]?.requested) {
+      throw new Error('Attempt reported cancellation without a run cancellation request');
+    }
     const succeeded = result.outcome === 'SUCCEEDED';
     await manager.query(
       `UPDATE app.task_attempts SET status = $2, finished_at = clock_timestamp(), output = $3 WHERE id = $1`,
@@ -424,7 +536,7 @@ export class RunsRepository {
     await manager.query(`UPDATE app.node_executions SET status = $2, status_reason = $3 WHERE id = $1`, [
       attempt.executionId,
       result.outcome,
-      succeeded ? null : result.code,
+      succeeded ? null : result.outcome === 'CANCELLED' ? 'RUN_CANCELLED' : result.code,
     ]);
     await manager.query(`UPDATE app.run_outbox SET delivered_at = NOW(), lease_token = NULL WHERE attempt_id = $1`, [
       attempt.id,
@@ -438,7 +550,8 @@ export class RunsRepository {
     attempt: ClaimedAttempt,
   ): Promise<z.infer<typeof nextExecution>[number] | undefined> {
     const rows: unknown = await manager.query(
-      `SELECT node.id, node.operation, run.priority, run.selection_profile_id AS "profileId"
+      `SELECT node.id, node.operation, run.priority, run.selection_profile_id AS "profileId",
+              run.cancel_requested_at IS NOT NULL AS "cancellationRequested"
        FROM app.node_executions AS node JOIN app.runs AS run ON run.id = node.run_id
        WHERE node.run_id = $1 AND node.position = $2`,
       [attempt.runId, attempt.position + 1],
@@ -454,6 +567,19 @@ export class RunsRepository {
   async markSucceeded(manager: EntityManager, runId: string): Promise<void> {
     await manager.query(
       "UPDATE app.runs SET status = 'SUCCEEDED', finished_at = clock_timestamp(), revision = revision + 1 WHERE id = $1",
+      [runId],
+    );
+  }
+
+  async markCancelled(manager: EntityManager, runId: string): Promise<void> {
+    await manager.query(
+      `UPDATE app.node_executions SET status = 'SKIPPED', status_reason = 'RUN_CANCELLED'
+       WHERE run_id = $1 AND status = 'PENDING'`,
+      [runId],
+    );
+    await manager.query(
+      `UPDATE app.runs SET status = 'CANCELLED', finished_at = clock_timestamp(), revision = revision + 1
+       WHERE id = $1`,
       [runId],
     );
   }

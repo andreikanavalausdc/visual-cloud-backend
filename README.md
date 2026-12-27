@@ -62,6 +62,8 @@ The settings are independent of the browser hostname.
   `AUTH_SELF_REGISTRATION=true` in `envs/.env.auth`. All users must verify their email before signing in.
 - To use [adaptive CSV forecasts](docs/runs.md#adaptive-csv-forecasts) with the default local Worker profile,
   deploy Uploads and Runs together and set `RUNS_ADAPTIVE_CSV=true` in `envs/.env.runs`.
+- For [run cancellation](docs/runs.md#run-cancellation), migrate Runs and upgrade the executors, proxy and client
+  before setting `RUNS_CANCELLATION=true` in both Auth and Runs. The default is off.
   AWS delivery, image workflows and custom profiles retain their existing estimates.
 
 A fresh Compose volume installs the registration function during initialization. For an existing Compose volume,

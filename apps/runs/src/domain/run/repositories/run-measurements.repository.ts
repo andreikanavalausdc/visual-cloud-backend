@@ -78,6 +78,7 @@ export class RunMeasurementsRepository {
        WHERE attempt.id = $1 AND run.aws_state_machine_arn IS NOT NULL
          AND ($2::text IS NULL OR (attempt.runtime_environment = $2 AND attempt.aws_claimed_at IS NOT NULL))
          AND attempt.started_at IS NOT NULL
+         AND (attempt.status <> 'CANCELLED' OR attempt.aws_claimed_at IS NOT NULL)
        FOR UPDATE OF run`,
       [params.attemptId, params.environment ?? null],
     );
@@ -169,6 +170,8 @@ export class RunMeasurementsRepository {
          JOIN app.task_attempts AS attempt ON attempt.execution_id = node.id
          LEFT JOIN app.task_measurements AS measurement ON measurement.attempt_id = attempt.id
          WHERE node.run_id = run.id
+           -- A cancelled job that never reached an AWS runtime has no attempt charge to wait for.
+           AND (attempt.status <> 'CANCELLED' OR attempt.aws_claimed_at IS NOT NULL)
        ) AS charges
        WHERE run.id = $1 AND run.finished_at IS NOT NULL`,
       [runId],

@@ -9,13 +9,21 @@ import { WebController } from '../../../../../../libs/shared/src/decorators/web-
 import { AuthClient } from '../../../../../../libs/shared/src/modules/auth-client/services/auth-client.service';
 import type { RunsEnvironment } from '../../../configs/schema.config';
 import { RUNS_SETTINGS } from '../../../configs/schema.config';
-import { createRunDTO, eventRevisionDTO, forecastDTO } from '../contracts/dto/run.dto';
+import { cancelRunDTO, createRunDTO, eventRevisionDTO, forecastDTO } from '../contracts/dto/run.dto';
 import type { SessionCredentials } from '../contracts/params/run.params';
 import type { ForecastSetRTO } from '../contracts/rto/forecast.rto';
-import type { AcceptedRunRTO, RunSnapshotRTO } from '../contracts/rto/run.rto';
+import type { AcceptedRunRTO, CancellationRequestedRTO, RunSnapshotRTO } from '../contracts/rto/run.rto';
 import type { RunNodeRTO } from '../contracts/rto/run-node.rto';
 import { resourceId } from '../contracts/run-identity.schema';
-import { ApiCreateRun, ApiGetRun, ApiRunEvents, ApiRunForecast, ApiRunNode } from '../decorators/run-swagger.decorator';
+import { isActiveRunStatus } from '../contracts/run-status.types';
+import {
+  ApiCancelRun,
+  ApiCreateRun,
+  ApiGetRun,
+  ApiRunEvents,
+  ApiRunForecast,
+  ApiRunNode,
+} from '../decorators/run-swagger.decorator';
 import { mapForecastSetToRTO } from '../helpers/map-forecast-set-to-rto.helper';
 import { mapRunNodeToRTO } from '../helpers/map-run-node-to-rto.helper';
 import { mapAcceptedRunToRTO, mapRunSnapshotToRTO } from '../helpers/map-run-snapshot-to-rto.helper';
@@ -81,6 +89,35 @@ export class RunsController {
       .catch(toRunHttpError);
     response.status(result.created ? 201 : 200);
     return mapAcceptedRunToRTO(result.run);
+  }
+
+  @Post('runs/:id/cancel')
+  @Header('Cache-Control', 'no-store')
+  @ApiCancelRun()
+  async cancel(
+    @Req() request: Request,
+    @Param('id') id: string,
+    @Body() body: unknown,
+    @Res({ passthrough: true }) response: Response,
+  ): Promise<CancellationRequestedRTO | RunSnapshotRTO> {
+    const { ownerId } = await this.authenticate(request);
+    if (!allowsBrowserWriteOrigin(request, this.settings.APP_ORIGIN)) {
+      throw new RequestError('ORIGIN_FORBIDDEN');
+    }
+    // Express skips non-JSON payloads. Accept an omitted body only if the request is actually empty.
+    if (body === undefined && (request.get('transfer-encoding') || Number(request.get('content-length')) > 0)) {
+      throw new RequestError('INVALID_REQUEST');
+    }
+    parseRunDTO(cancelRunDTO, body);
+    const snapshot = await this.runs.cancel({ ownerId, id: parseRunDTO(resourceId, id) }).catch(toRunHttpError);
+    const { status, cancelRequestedAt } = snapshot.run;
+    if (!isActiveRunStatus(status)) {
+      response.status(200);
+      return mapRunSnapshotToRTO(snapshot);
+    }
+    if (cancelRequestedAt === null) throw new RequestError('INTERNAL_ERROR');
+    response.status(202);
+    return { run_id: snapshot.run.id, status, cancel_requested_at: cancelRequestedAt };
   }
 
   @Get('workflow-versions/:id/runs/by-request/:requestKey')

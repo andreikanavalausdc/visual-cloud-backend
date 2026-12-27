@@ -8,7 +8,11 @@ import { RequestError } from '../../../../../../libs/bootstrap/src/http';
 import { InternalController } from '../../../../../../libs/shared/src/decorators/internal-controller.decorator';
 import type { RunsEnvironment } from '../../../configs/schema.config';
 import { RUNS_SETTINGS } from '../../../configs/schema.config';
-import { claimAwsAttemptDTO, recordExecutorMeasurementDTO } from '../contracts/dto/internal-aws-attempt.dto';
+import {
+  cancellationProbeDTO,
+  claimAwsAttemptDTO,
+  recordExecutorMeasurementDTO,
+} from '../contracts/dto/internal-aws-attempt.dto';
 import { resourceId } from '../contracts/run-identity.schema';
 import { mapAttemptJobSourceToDispatch } from '../helpers/map-attempt-job-source-to-dispatch.helper';
 import { RunsService } from '../services/runs.service';
@@ -36,11 +40,32 @@ export class InternalAwsAttemptsController {
       throw new RequestError('INVALID_REQUEST');
     }
     const attempt = await this.runs.claimAwsAttempt({ id: id.data, environment: dto.data.environment });
-    if (attempt) {
+    if (attempt === 'CANCELLED') {
+      response.setHeader('X-Attempt-Cancelled', 'true');
+      response.status(204).end();
+    } else if (attempt) {
       response.status(200).json(mapAttemptJobSourceToDispatch(attempt));
     } else {
       response.status(204).end();
     }
+  }
+
+  @Post(':id/cancellation')
+  @Header('Cache-Control', 'no-store')
+  @HttpCode(200)
+  async cancellation(
+    @Param('id') rawId: string,
+    @Body() body: unknown,
+    @Req() request: Request,
+  ): Promise<{ cancel_requested: boolean }> {
+    const dto = cancellationProbeDTO.safeParse(body);
+    if (!dto.success) throw new RequestError('INVALID_REQUEST');
+    this.authenticate(request, dto.data.environment === 'LOCAL');
+    const id = resourceId.safeParse(rawId);
+    if (!id.success) throw new RequestError('INVALID_REQUEST');
+    const requested = await this.runs.cancellationRequested(id.data, dto.data.environment);
+    if (requested === null) throw new RequestError('RESOURCE_UNAVAILABLE');
+    return { cancel_requested: requested };
   }
 
   @Post(':id/measurements')
@@ -62,8 +87,8 @@ export class InternalAwsAttemptsController {
     }
   }
 
-  private authenticate(request: Request): void {
-    const token = this.settings.AWS_EXECUTOR_TOKEN;
+  private authenticate(request: Request, local = false): void {
+    const token = local ? this.settings.LOCAL_EXECUTOR_TOKEN : this.settings.AWS_EXECUTOR_TOKEN;
     if (!token) {
       throw new RequestError('RESOURCE_UNAVAILABLE');
     }

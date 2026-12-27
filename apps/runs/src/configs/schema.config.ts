@@ -17,6 +17,7 @@ export const runsEnvironment = databaseEnvironment
     LOCAL_EXECUTOR_ORIGIN: httpOrigin.default('http://127.0.0.1:3005'),
     LOCAL_EXECUTOR_TOKEN: serviceToken,
     RUNS_ADAPTIVE_CSV: z.enum(['true', 'false']).optional(),
+    RUNS_CANCELLATION: z.enum(['true', 'false']).optional(),
     AWS_STATE_MACHINE_ARN: stateMachineArn.optional(),
     AWS_EXECUTOR_TOKEN: serviceToken.optional(),
     APP_PORT: port.default(3004),

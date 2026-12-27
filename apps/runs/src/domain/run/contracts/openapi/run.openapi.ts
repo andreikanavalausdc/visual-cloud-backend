@@ -1,13 +1,8 @@
 import type { SchemaObject } from '@nestjs/swagger';
 
-import {
-  nullSchema,
-  objectSchema,
-  timestampSchema,
-  uuidSchema,
-} from '../../../../../../../libs/bootstrap/src/openapi-schema';
+import { objectSchema, timestampSchema, uuidSchema } from '../../../../../../../libs/bootstrap/src/openapi-schema';
 import { uploadOpenApiSchema } from '../../../../../../../libs/bootstrap/src/upload.openapi';
-import { nodeStatus, runPriority, runStatus } from '../run-status.types';
+import { activeRunStatuses, nodeStatus, runPriority, runStatus } from '../run-status.types';
 import { runMeasurementsOpenApiSchema } from './selection.openapi';
 
 const text: SchemaObject = { type: 'string' };
@@ -21,6 +16,11 @@ const common = {
   accepted_at: timestampSchema,
 };
 export const acceptedRunSchema = objectSchema({ run_id: uuidSchema, ...common });
+export const cancellationRequestedSchema = objectSchema({
+  run_id: uuidSchema,
+  status: { ...text, enum: [...activeRunStatuses] },
+  cancel_requested_at: timestampSchema,
+});
 const graph = objectSchema({
   nodes: {
     type: 'array',
@@ -47,7 +47,12 @@ export const runSnapshotSchema = objectSchema({
     finished_at: { ...timestampSchema, nullable: true },
     error_code: { ...text, nullable: true },
     safe_error_message: { ...text, nullable: true },
-    cancel_requested_at: nullSchema,
+    cancel_requested_at: {
+      ...timestampSchema,
+      nullable: true,
+      description:
+        'First accepted cancellation request. While the run is ACCEPTED or RUNNING this indicates cancellation in progress.',
+    },
   }),
   workflow: objectSchema({
     id: uuidSchema,
@@ -74,7 +79,10 @@ export const runSnapshotSchema = objectSchema({
   intermediate_files: { type: 'array', items: file },
   measurements: { ...runMeasurementsOpenApiSchema, nullable: true },
   capabilities: objectSchema({
-    can_cancel: { type: 'boolean', enum: [false] },
+    can_cancel: {
+      type: 'boolean',
+      description: 'True for an active run that supports cancellation and has no request pending.',
+    },
     can_run_again: { type: 'boolean', enum: [true] },
   }),
 });

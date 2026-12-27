@@ -23,7 +23,9 @@ interface CollectTrialParams {
 }
 
 export function isTerminal(snapshot: RunEvidence | null): boolean {
-  return snapshot?.run.status === 'SUCCEEDED' || snapshot?.run.status === 'FAILED';
+  return (
+    snapshot?.run.status === 'SUCCEEDED' || snapshot?.run.status === 'FAILED' || snapshot?.run.status === 'CANCELLED'
+  );
 }
 
 export function errorMessage(error: unknown): string {
