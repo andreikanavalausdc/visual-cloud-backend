@@ -1,13 +1,15 @@
-import { Body, Get, Header, HttpCode, Inject, Param, Post, Query, Req } from '@nestjs/common';
+import { applyDecorators, Body, Get, Header, HttpCode, Inject, Param, Post, Query, Req } from '@nestjs/common';
 import {
   ApiBadRequestResponse,
   ApiBody,
   ApiCookieAuth,
+  ApiCreatedResponse,
   ApiOkResponse,
   ApiOperation,
   ApiParam,
   ApiQuery,
   ApiTags,
+  ApiUnprocessableEntityResponse,
 } from '@nestjs/swagger';
 import { parse } from 'cookie';
 import type { Request } from 'express';
@@ -20,7 +22,10 @@ import { AuthClient } from '../../../../../../libs/shared/src/modules/auth-clien
 import type { WorkflowsEnvironment } from '../../../configs/schema.config';
 import { WORKFLOWS_SETTINGS } from '../../../configs/schema.config';
 import {
+  archiveActionDTO,
+  copyWorkflowDTO,
   createWorkflowDTO,
+  renameWorkflowDTO,
   resourceId,
   saveWorkflowVersionDTO,
   setWorkflowPinDTO,
@@ -29,18 +34,23 @@ import {
 import type { SaveWorkflowInput } from '../contracts/inputs/save-workflow.input';
 import { operationsOpenApiSchema } from '../contracts/openapi/operations.openapi';
 import {
+  createWorkflowOpenApiSchema,
+  renameWorkflowOpenApiSchema,
+  savedWorkflowOpenApiSchema,
   setWorkflowPinOpenApiSchema,
   workflowDetailOpenApiSchema,
   workflowListOpenApiSchema,
+  workflowMetadataOpenApiSchema,
   workflowPinOpenApiSchema,
 } from '../contracts/openapi/workflow-list.openapi';
-import type { OwnerResourceParams } from '../contracts/params/workflow.params';
+import type { OwnerResourceParams, WorkflowChange } from '../contracts/params/workflow.params';
 import type {
   OperationRTO,
   SavedVersionRTO,
   SaveWorkflowRTO,
   WorkflowCardRTO,
   WorkflowListItemRTO,
+  WorkflowMetadataRTO,
   WorkflowPinRTO,
 } from '../contracts/rto/workflow.rto';
 import { mapGraphDTOToGraphInput } from '../helpers/map-graph-dto-to-graph-input.helper';
@@ -50,11 +60,34 @@ import {
   mapSaveWorkflowResultToRTO,
   mapWorkflowCardToRTO,
   mapWorkflowListItemToRTO,
+  mapWorkflowToRTO,
 } from '../helpers/map-workflow-responses.helper';
 import { parseWorkflowDTO } from '../helpers/parse-workflow-dto.helper';
 import { toWorkflowHttpError } from '../helpers/to-workflow-http-error.helper';
 import { parseWorkflowListParams } from '../helpers/workflow-cursor.helper';
 import { WorkflowsService } from '../services/workflows.service';
+
+function apiWorkflowWrite() {
+  return applyDecorators(
+    Header('Cache-Control', 'no-store'),
+    ApiBadRequestResponse({ description: 'INVALID_REQUEST. Check the workflow ID and request fields.' }),
+    ApiHttpError('AUTH_REQUIRED'),
+    ApiHttpError('ORIGIN_FORBIDDEN'),
+    ApiHttpError('RESOURCE_UNAVAILABLE'),
+    ApiHttpError('REQUEST_TOO_LARGE'),
+    ApiHttpError('SERVICE_UNAVAILABLE'),
+  );
+}
+
+function apiMetadataChange(summary: string) {
+  return applyDecorators(
+    apiWorkflowWrite(),
+    HttpCode(200),
+    ApiOperation({ summary, description: 'Requires the matching browser Origin. Does not publish a version.' }),
+    ApiParam({ name: 'id', format: 'uuid', type: String }),
+    ApiOkResponse({ schema: workflowMetadataOpenApiSchema, description: 'Current workflow metadata' }),
+  );
+}
 
 @ApiTags('Workflows')
 @ApiCookieAuth('session')
@@ -92,7 +125,13 @@ export class WorkflowsController {
     type: Boolean,
     description: 'Only pinned active workflows of this owner. Defaults to false.',
   })
-  @ApiQuery({ name: 'cursor', required: false, description: 'Use next_cursor with the same q, sort and pinned_only' })
+  @ApiQuery({
+    name: 'archived_only',
+    required: false,
+    type: Boolean,
+    description: 'Only archived workflows. Defaults to false. Cannot be combined with pinned_only=true.',
+  })
+  @ApiQuery({ name: 'cursor', required: false, description: 'Use next_cursor with the same filters and sort' })
   @ApiOkResponse({ schema: workflowListOpenApiSchema, description: 'Latest published summaries for the current owner' })
   @Header('Cache-Control', 'no-store')
   async listWorkflows(
@@ -102,6 +141,27 @@ export class WorkflowsController {
     const ownerId = await this.ownerId(request);
     const page = await this.workflows.list(parseWorkflowListParams(ownerId, query));
     return { items: page.items.map(mapWorkflowCardToRTO), next_cursor: page.nextCursor };
+  }
+
+  @Post('workflows/:id/rename')
+  @apiMetadataChange('Rename an active workflow')
+  @ApiBody({ schema: renameWorkflowOpenApiSchema })
+  rename(@Req() request: Request, @Param('id') id: string, @Body() body: unknown): Promise<WorkflowMetadataRTO> {
+    return this.changeMetadata(request, id, 'rename', body);
+  }
+
+  @Post('workflows/:id/archive')
+  @apiMetadataChange('Archive a workflow and clear its pin')
+  @ApiBody({ required: false, schema: { type: 'object', additionalProperties: false } })
+  archive(@Req() request: Request, @Param('id') id: string, @Body() body: unknown): Promise<WorkflowMetadataRTO> {
+    return this.changeMetadata(request, id, 'archive', body);
+  }
+
+  @Post('workflows/:id/restore')
+  @apiMetadataChange('Restore a workflow to the active library')
+  @ApiBody({ required: false, schema: { type: 'object', additionalProperties: false } })
+  restore(@Req() request: Request, @Param('id') id: string, @Body() body: unknown): Promise<WorkflowMetadataRTO> {
+    return this.changeMetadata(request, id, 'restore', body);
   }
 
   @Post('workflows/:id/pin')
@@ -142,7 +202,7 @@ export class WorkflowsController {
   ): Promise<WorkflowListItemRTO & { capabilities: { workflow_management: boolean } }> {
     const params = await this.resource(request, id);
     const workflow = await this.workflows.getWorkflow(params).catch(toWorkflowHttpError);
-    return { ...mapWorkflowListItemToRTO(workflow), capabilities: { workflow_management: false } };
+    return { ...mapWorkflowListItemToRTO(workflow), capabilities: { workflow_management: true } };
   }
 
   @Get('workflow-versions/:id')
@@ -166,18 +226,28 @@ export class WorkflowsController {
   }
 
   @Post('workflows')
-  @Header('Cache-Control', 'no-store')
+  @apiWorkflowWrite()
+  @ApiOperation({
+    summary: 'Create a workflow from a graph or copy one published version',
+    description:
+      'Supply exactly one of graph or source_version_id. Retry the same intent with the same request_key. For copies, node_id_map maps source node UUIDs to fresh node UUIDs.',
+  })
+  @ApiBody({ schema: createWorkflowOpenApiSchema })
+  @ApiCreatedResponse({ schema: savedWorkflowOpenApiSchema, description: 'Version 1 of the new workflow' })
+  @ApiHttpError('REQUEST_KEY_CONFLICT')
+  @ApiUnprocessableEntityResponse({ description: 'Invalid graph or operation parameters' })
   async createWorkflow(@Req() request: Request, @Body() body: unknown): Promise<SaveWorkflowRTO> {
     const ownerId = await this.ownerIdForWrite(request);
     try {
-      const dto = parseWorkflowDTO(createWorkflowDTO, body);
-      const input: SaveWorkflowInput = {
-        kind: 'create',
-        ownerId,
-        name: dto.name,
-        requestKey: dto.request_key,
-        graph: mapGraphDTOToGraphInput(dto.graph),
-      };
+      const dto =
+        body && typeof body === 'object' && 'source_version_id' in body
+          ? parseWorkflowDTO(copyWorkflowDTO, body)
+          : parseWorkflowDTO(createWorkflowDTO, body);
+      const common = { ownerId, name: dto.name, requestKey: dto.request_key };
+      const input: SaveWorkflowInput =
+        'source_version_id' in dto
+          ? { ...common, kind: 'copy', sourceVersionId: dto.source_version_id }
+          : { ...common, kind: 'create', graph: mapGraphDTOToGraphInput(dto.graph) };
       return mapSaveWorkflowResultToRTO(await this.workflows.save(input));
     } catch (error) {
       return toWorkflowHttpError(error);
@@ -202,6 +272,29 @@ export class WorkflowsController {
     } catch (error) {
       return toWorkflowHttpError(error);
     }
+  }
+
+  private async changeMetadata(
+    request: Request,
+    rawId: string,
+    kind: WorkflowChange['kind'],
+    body: unknown,
+  ): Promise<WorkflowMetadataRTO> {
+    const ownerId = await this.ownerIdForWrite(request);
+    const id = parseWorkflowDTO(resourceId, rawId);
+    let change: WorkflowChange;
+    if (kind === 'rename') {
+      change = { kind, name: parseWorkflowDTO(renameWorkflowDTO, body).name };
+    } else {
+      // Express skips non-JSON bodies. Only accept an omitted body when the request really is empty.
+      if (body === undefined && (request.get('transfer-encoding') || Number(request.get('content-length')) > 0)) {
+        throw new RequestError('INVALID_REQUEST');
+      }
+      parseWorkflowDTO(archiveActionDTO, body);
+      change = { kind };
+    }
+    const workflow = await this.workflows.changeMetadata({ ownerId, id }, change).catch(toWorkflowHttpError);
+    return { ...mapWorkflowToRTO(workflow), is_pinned: workflow.isPinned };
   }
 
   private ownerId(request: Request): Promise<string> {

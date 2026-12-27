@@ -67,8 +67,11 @@ export interface WorkflowGraph {
   edges: WorkflowEdge[];
 }
 
-export interface WorkflowListItem extends Workflow {
+export interface WorkflowMetadata extends Workflow {
   isPinned: boolean;
+}
+
+export interface WorkflowListItem extends WorkflowMetadata {
   latestVersion: VersionSummary | null;
 }
 

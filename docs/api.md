@@ -13,13 +13,13 @@ Uploads retains the file when metadata publication returns an uncertain result. 
 
 ## Auth API
 
-| Route                      | Expected behavior                                                                                                                        |
-| -------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
-| `GET /api/v1/auth/registration` | Returns `200` with `{enabled}` before sign-in. |
-| `POST /api/v1/auth/register` | Accepts JSON `{email, username, password}`. Returns `204` on success. |
-| `POST /api/v1/auth/login`  | Accepts JSON `{email, password}`. Returns `200` with `{user, capabilities}` and sets a session cookie. Invalid credentials return `401`. |
-| `GET /api/v1/auth/session` | Returns `200` with `{user, capabilities}` for an active session or `401 AUTH_REQUIRED`.                                                  |
-| `POST /api/v1/auth/logout` | Revokes the session, clears the cookie, and returns `204`.                                                                               |
+| Route                           | Expected behavior                                                                                                                        |
+| ------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /api/v1/auth/registration` | Returns `200` with `{enabled}` before sign-in.                                                                                           |
+| `POST /api/v1/auth/register`    | Accepts JSON `{email, username, password}`. Returns `204` on success.                                                                    |
+| `POST /api/v1/auth/login`       | Accepts JSON `{email, password}`. Returns `200` with `{user, capabilities}` and sets a session cookie. Invalid credentials return `401`. |
+| `GET /api/v1/auth/session`      | Returns `200` with `{user, capabilities}` for an active session or `401 AUTH_REQUIRED`.                                                  |
+| `POST /api/v1/auth/logout`      | Revokes the session, clears the cookie, and returns `204`.                                                                               |
 
 Registration, login and logout require an `Origin` header equal to `APP_ORIGIN`. Browser requests include credentials. The cookie
 lasts eight hours. With an HTTPS origin, Auth sets a `Secure`, host-only `__Host-vcp_session` cookie. HTTP is available
@@ -51,16 +51,19 @@ The Users role has no direct insert permission on `app.users`.
 
 ## Workflows API
 
-| Route                                     | Behavior                                                                           |
-| ----------------------------------------- | ---------------------------------------------------------------------------------- |
-| `GET /api/v1/operations`                  | Defaults to CSV. Use `?input_kind=IMAGE` to list Resize and Export image.          |
-| `GET /api/v1/workflows`                   | Lists active workflows. Supports `pinned_only`, `q`, `sort` and `cursor`.          |
-| `GET /api/v1/workflows/:id`               | Returns workflow details, `is_pinned` and the latest published version summary.    |
-| `GET /api/v1/workflow-versions/:id`       | Returns the exact published graph and operation contracts referenced by its nodes. |
-| `POST /api/v1/workflows`                  | Accepts `{request_key, name, graph}` and publishes version 1.                      |
-| `POST /api/v1/workflows/:id/pin`          | Sets `is_pinned` for one active workflow. Returns the saved state.                 |
-| `POST /api/v1/workflows/:id/versions`     | Accepts `{request_key, base_version_id, graph}` and publishes the next version.    |
-| `GET /api/v1/workflow-saves/:request_key` | Returns the saved result as `{state: "SUCCEEDED", result}` once committed.         |
+| Route                                     | Behavior                                                                                             |
+| ----------------------------------------- | ---------------------------------------------------------------------------------------------------- |
+| `GET /api/v1/operations`                  | Defaults to CSV. Use `?input_kind=IMAGE` to list Resize and Export image.                            |
+| `GET /api/v1/workflows`                   | Lists active workflows by default. Accepts `pinned_only`, `archived_only`, `q`, `sort` and `cursor`. |
+| `GET /api/v1/workflows/:id`               | Returns workflow details, `is_pinned` and the latest published version summary.                      |
+| `GET /api/v1/workflow-versions/:id`       | Returns the exact published graph and operation contracts referenced by its nodes.                   |
+| `POST /api/v1/workflows`                  | Creates version 1 from `{request_key, name, graph}` or `{request_key, name, source_version_id}`.     |
+| `POST /api/v1/workflows/:id/rename`       | Sets the name of an active workflow.                                                                 |
+| `POST /api/v1/workflows/:id/archive`      | Moves a workflow to the archive and clears its pin.                                                  |
+| `POST /api/v1/workflows/:id/restore`      | Returns an archived workflow to the active library.                                                  |
+| `POST /api/v1/workflows/:id/pin`          | Sets `is_pinned` for one active workflow. Returns the saved state.                                   |
+| `POST /api/v1/workflows/:id/versions`     | Accepts `{request_key, base_version_id, graph}` and publishes the next version.                      |
+| `GET /api/v1/workflow-saves/:request_key` | Returns the saved result as `{state: "SUCCEEDED", result}` once committed.                           |
 
 ### Listing workflows
 
@@ -76,7 +79,7 @@ matches everything. Search matches a literal substring of the name ignoring case
 
 Ties use the workflow UUID in the same direction. Repeat the same query with `cursor` set to the URL-encoded
 `next_cursor` until it is null. The unfiltered library without `q` or `sort` retains the original UUID cursor.
-For pins and queries with `q` or `sort`, the cursor is opaque and bound to the owner, pin filter, trimmed query and
+For pins, the archive and queries with `q` or `sort`, the cursor is opaque and bound to the owner, view, trimmed query and
 effective sort. Reset it on changes. Invalid query
 values, malformed tokens and incompatible cursors return HTTP 400 with `INVALID_REQUEST`. Each page reads current data.
 Restart pagination after changes that can move rows in the selected order.
@@ -107,12 +110,57 @@ incorrect Origin returns 403. Foreign, missing and archived workflow IDs all ret
 On success update the card, detail and sidebar and refresh the pinned sequence from its first page.
 On failure revert optimistic changes and re-read the server state. Clear cached lists on account changes.
 During rollout, older servers can ignore the filter. Require an explicit boolean `is_pinned` on cards before
-offering commands and render only entries with `is_pinned === true` in the pinned view. The existing
-`workflow_management` capability remains false until other management operations ship.
+offering commands and render only entries with `is_pinned === true` in the pinned view.
 
 Apply the Workflows migration before starting the new service. Allow the pin POST route through the reverse proxy
 alongside the versions route. For a code rollback the old service can ignore the extra column. A schema rollback
 drops pin preferences while preserving workflows, saves and published versions.
+
+### Managing workflows
+
+Auth and workflow details advertise `capabilities.workflow_management: true`. All commands require the session
+cookie and matching browser `Origin`. The server derives ownership from the session. Missing and foreign resources
+return `404 RESOURCE_UNAVAILABLE`. Deploy Workflows, Runs and the proxy routes before advertising the capability in Auth.
+Allow the nested paths `rename`, `archive` and `restore` alongside `versions` and `pin`. No additional migration
+is needed after the workflow pins migration.
+
+Send `{"name":"Monthly orders"}` to the rename route. Names are trimmed, must have 1–120 characters and can repeat.
+Renaming updates the library and details without publishing a version or rewriting historical run snapshots.
+Concurrent renames use the last committed name.
+
+Send an empty object or omit the body for archive and restore. Rename, archive and restore each return HTTP 200
+with `{id, name, created_at, archived_at, is_pinned}`. Repeating an archive preserves its timestamp. Restoring an
+archived workflow clears `archived_at` and leaves it unpinned. A repeated restore on an active workflow preserves
+any subsequent pin. Refresh affected lists from page one after a change.
+
+Use `GET /api/v1/workflows?archived_only=true` to list only the owner's archive. Search and all six sorts work
+with a separate cursor. The filter defaults to false. Combining both `archived_only=true` and `pinned_only=true`
+or using a value other than `true` or `false` returns 400.
+
+The owner can still read archived workflow details, published versions, save receipts and past runs. Archiving
+does not cancel accepted runs or requests that already read the active workflow. New rename, pin, version, copy, forecast and run requests for an archived source
+return 404 until restoration. A retry of an already accepted save or run with the same intent remains recoverable.
+
+### Copying an exact version
+
+Send a new UUID `request_key`, the desired name and one published version UUID to `POST /api/v1/workflows`.
+
+```json
+{
+  "request_key": "45ae943d-2a11-48b6-894f-843d72264c02",
+  "name": "Monthly orders (copy)",
+  "source_version_id": "ba77cd16-d30a-40b5-a970-9b895a3b19f2"
+}
+```
+
+The server loads that exact version, including older versions. It assigns new workflow, version and node IDs,
+remaps the edges, and retains the operations, parameters, titles and positions. The copy starts at version 1
+without pins, uploads, results or runs. The 201 response uses the regular save shape. In `node_id_map`,
+`client_id` is the source node UUID. Supplying both `graph` and `source_version_id` returns 400.
+
+Keep the same key for retries, including after a timeout. Copies, creations and revisions share one key space per
+owner. Changing the source version, name or command for an accepted key returns `409 REQUEST_KEY_CONFLICT`.
+Use `GET /api/v1/workflow-saves/{request_key}` to recover the result even after the source has been archived.
 
 ### Reading and saving graphs
 
@@ -122,7 +170,8 @@ with `source_client_id` and `target_client_id`. An accepted graph has 1–30 blo
 or parameters return 422 with paths and affected block or edge identifiers.
 
 Both save endpoints return 201 with the canonical graph and `node_id_map`. Repeating the same request key and intent
-returns the original result. A reused key with changed intent returns `409 REQUEST_KEY_CONFLICT`. A stale base returns
+returns the original IDs, graph and mapping with current workflow metadata. A reused key with changed intent returns
+`409 REQUEST_KEY_CONFLICT`. A stale base returns
 `409 VERSION_CONFLICT` with `error.current_version_id`. A recovery lookup can return 404 before the transaction commits.
 Retry with the original request key after an uncertain response.
 

@@ -13,10 +13,13 @@ export const listWorkflowsDTO = z.object({
   q: z.string().trim().max(120).refine(isStorableText).optional(),
   sort: workflowSort.optional(),
   pinned_only: z.enum(['true', 'false']).optional(),
+  archived_only: z.enum(['true', 'false']).optional(),
   cursor: z.string().min(1).max(2048).optional(),
 });
 
 export const setWorkflowPinDTO = z.strictObject({ is_pinned: z.boolean() });
+export const renameWorkflowDTO = z.strictObject({ name: title(120) });
+export const archiveActionDTO = z.strictObject({}).optional();
 
 export const graphDTO = z.strictObject({
   nodes: z.array(
@@ -37,7 +40,8 @@ export const graphDTO = z.strictObject({
   ),
 });
 
-export const createWorkflowDTO = z.strictObject({ request_key: resourceId, name: title(120), graph: graphDTO });
+export const createWorkflowDTO = renameWorkflowDTO.extend({ request_key: resourceId, graph: graphDTO });
+export const copyWorkflowDTO = renameWorkflowDTO.extend({ request_key: resourceId, source_version_id: resourceId });
 export const saveWorkflowVersionDTO = z.strictObject({
   request_key: resourceId,
   base_version_id: resourceId,

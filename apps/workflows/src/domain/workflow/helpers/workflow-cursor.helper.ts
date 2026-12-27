@@ -12,8 +12,9 @@ const cursorPayload = z.strictObject({ id: resourceId, key: z.string(), context:
 
 // Detect an incompatible page or a damaged token. The SQL owner predicate enforces access independently.
 function context(params: ListWorkflowsParams, id: string, key: string): string {
+  const scope = params.archivedOnly ? 'archive-v1' : params.pinnedOnly ? 'pinned-v1' : 1;
   return createHash('sha256')
-    .update(JSON.stringify([params.pinnedOnly ? 'pinned-v1' : 1, params.ownerId, params.q, params.sort, id, key]))
+    .update(JSON.stringify([scope, params.ownerId, params.q, params.sort, id, key]))
     .digest('base64url');
 }
 
@@ -24,13 +25,15 @@ export function workflowCursor(params: ListWorkflowsParams, item: WorkflowCard):
 }
 
 export function parseWorkflowListParams(ownerId: string, query: unknown): ListWorkflowsParams {
-  const { q, sort, cursor, pinned_only } = parseWorkflowDTO(listWorkflowsDTO, query);
+  const { q, sort, cursor, pinned_only, archived_only } = parseWorkflowDTO(listWorkflowsDTO, query);
+  if (pinned_only === 'true' && archived_only === 'true') throw new RequestError('INVALID_REQUEST');
   const params: ListWorkflowsParams = {
     ownerId,
     q: q ?? '',
     sort: sort ?? 'created_desc',
     pinnedOnly: pinned_only === 'true',
-    legacy: pinned_only !== 'true' && q === undefined && sort === undefined,
+    archivedOnly: archived_only === 'true',
+    legacy: pinned_only !== 'true' && archived_only !== 'true' && q === undefined && sort === undefined,
   };
   if (cursor === undefined) return params;
   if (params.legacy) return { ...params, cursor: { id: parseWorkflowDTO(resourceId, cursor) } };

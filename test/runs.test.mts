@@ -769,6 +769,40 @@ await test(
     assert.equal(new Set(dispatched).size, 4);
     assert.equal(await outputBytes(success), 'item,amount\nB,15\nC,25\n');
 
+    await t.test('BE-14.4 keeps run history and retries available but blocks new work while archived', async () => {
+      const url = WORKFLOWS_ORIGIN + '/api/v1/workflows/' + version.workflow.id;
+      async function change(action: string, body: object = {}) {
+        const response = await fetch(url + '/' + action, { method: 'POST', headers, body: JSON.stringify(body) });
+        await json(response, 200, z.object({}));
+      }
+
+      const currentForecast = await json(await preview(version.version.id, inputId), 201, forecastSet);
+      await change('rename', { name: 'Updated prices' });
+      await change('archive');
+      try {
+        await json(
+          await fetch(url, { headers }),
+          200,
+          z.object({ name: z.literal('Updated prices'), archived_at: z.iso.datetime() }),
+        );
+        const historical = await json(await read('runs/' + first.run_id), 200, snapshot);
+        assert.equal(historical.workflow.name, 'Prices');
+        assert.deepEqual(historical.workflow, success.workflow);
+        assert.deepEqual(historical.results, success.results);
+        assert.deepEqual(await json(await submit(original), 200, acceptedRun), first);
+        assert.equal(
+          (await json(await preview(newer.version.id, inputId), 404, safeError)).error.code,
+          'RESOURCE_UNAVAILABLE',
+        );
+        const launch = { ...original, request_key: randomUUID(), forecast_id: currentForecast.id };
+        assert.equal((await json(await submit(launch), 404, safeError)).error.code, 'RESOURCE_UNAVAILABLE');
+      } finally {
+        await change('restore');
+        await change('rename', { name: success.workflow.name });
+      }
+      await json(await preview(version.version.id, inputId), 201, forecastSet);
+    });
+
     await t.test(
       'adaptive CSV uses verified repeat uploads and recommends a priority at the final Worker time',
       async () => {

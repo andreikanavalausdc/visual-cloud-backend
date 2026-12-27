@@ -254,4 +254,34 @@ export async function verifyWorkflowPagination(
       );
     }
   });
+
+  await t.test('BE-14.4 archive and library cursors are not interchangeable', async () => {
+    const archive = { archived_only: 'true' };
+    await invalid({ archived_only: 'yes' });
+    await invalid({ ...archive, pinned_only: 'true' });
+    await invalid({ ...archive, cursor });
+    await invalid({ ...next, ...archive });
+    assert.equal((await read('workflows?archived_only=true&archived_only=false')).status, 400);
+    await database.query('UPDATE app.workflows SET archived_at = clock_timestamp() WHERE id = ANY($1::uuid[])', [
+      [...batchIds],
+    ]);
+    assert.equal((await readWorkflowPage(read, { q: 'Batch', archived_only: 'false' })).items.length, 0);
+    assert.equal((await readWorkflowPage(read, { pinned_only: 'true' })).items.length, 0);
+    for (const sort of sorts) {
+      const query = { ...archive, q: 'Batch', sort };
+      const first = await readWorkflowPage(read, query);
+      assert.ok(first.next_cursor);
+      const second = await readWorkflowPage(read, { ...query, cursor: first.next_cursor });
+      assert.equal(second.next_cursor, null);
+      const rows = [...first.items, ...second.items];
+      assert.ok(rows.every((item) => item.archived_at && !item.is_pinned));
+      assert.deepEqual(
+        rows.map((row) => row.id),
+        ordered(sort).filter((id) => batchIds.has(id)),
+        sort,
+      );
+      await invalid({ sort, q: query.q, cursor: first.next_cursor });
+      await invalid({ ...query, cursor: first.next_cursor }, otherCookie);
+    }
+  });
 }

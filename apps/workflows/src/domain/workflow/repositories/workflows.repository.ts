@@ -6,15 +6,17 @@ import { DataSource } from 'typeorm';
 import { z } from 'zod';
 
 import type { SaveWorkflowInput } from '../contracts/inputs/save-workflow.input';
-import type { ListWorkflowsParams, OwnerResourceParams } from '../contracts/params/workflow.params';
+import type { ListWorkflowsParams, OwnerResourceParams, WorkflowChange } from '../contracts/params/workflow.params';
 import type { SaveWorkflowResult } from '../contracts/results/save-workflow.result';
 import type { SavedWorkflowVersionResult } from '../contracts/results/saved-workflow-version.result';
 import type {
+  GraphInput,
   OperationVersion,
   Workflow,
   WorkflowCard,
   WorkflowGraph,
   WorkflowListItem,
+  WorkflowMetadata,
   WorkflowVersion,
 } from '../contracts/workflow.types';
 import { asParameters } from '../helpers/validate-graph.helper';
@@ -52,8 +54,8 @@ const operationRow = z.object({
   parameter_contract: parameters,
   description: z.string(),
 });
-const listRow = workflowRow.extend({
-  is_pinned: z.boolean(),
+const metadataRow = workflowRow.extend({ is_pinned: z.boolean() });
+const listRow = metadataRow.extend({
   latest_id: z.uuid().nullable(),
   latest_version: z.int().positive().nullable(),
   latest_created_at: z.date().nullable(),
@@ -70,9 +72,11 @@ const saveRow = z.object({ workflow_version_id: z.uuid(), client_ids: z.array(z.
 
 function fingerprint(input: SaveWorkflowInput): Buffer {
   const intent =
-    input.kind === 'create'
-      ? { kind: input.kind, name: input.name, graph: input.graph }
-      : { kind: input.kind, workflowId: input.workflowId, baseVersionId: input.baseVersionId, graph: input.graph };
+    input.kind === 'copy'
+      ? { kind: input.kind, name: input.name, sourceVersionId: input.sourceVersionId }
+      : input.kind === 'create'
+        ? { kind: input.kind, name: input.name, graph: input.graph }
+        : { kind: input.kind, workflowId: input.workflowId, baseVersionId: input.baseVersionId, graph: input.graph };
   const serialized = JSON.stringify(intent, (_key, value: unknown): unknown => {
     if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
       const object: Record<string, unknown> = Object.fromEntries(Object.entries(value));
@@ -156,7 +160,8 @@ function workflowPageQuery(params: ListWorkflowsParams, limit: number): { sql: s
     }
   }
   const pins = params.pinnedOnly ? 'AND w.is_pinned' : '';
-  const page = `WHERE w.owner_id = $1 AND w.archived_at IS NULL ${pins} ${search} ${seek} ${order} LIMIT $2`;
+  const archive = params.archivedOnly ? 'w.archived_at IS NOT NULL' : 'w.archived_at IS NULL';
+  const page = `WHERE w.owner_id = $1 AND ${archive} ${pins} ${search} ${seek} ${order} LIMIT $2`;
 
   if (bySteps) {
     return {
@@ -336,10 +341,29 @@ export class WorkflowSaveRepository {
     return findOperations(this.manager, ids);
   }
 
-  async publish(input: SaveWorkflowInput, version: number): Promise<SaveWorkflowResult> {
+  async copySource(params: OwnerResourceParams): Promise<GraphInput | null> {
+    // Keep the source active until commit. A published version and its graph are immutable.
+    const rows: unknown = await this.manager.query(
+      `SELECT v.id FROM app.workflow_versions v JOIN app.workflows w ON w.id = v.workflow_id
+       WHERE v.id = $1 AND w.owner_id = $2 AND w.archived_at IS NULL AND v.published_at IS NOT NULL
+       FOR SHARE OF w`,
+      [params.id, params.ownerId],
+    );
+    if (!z.array(z.object({ id: z.uuid() })).parse(rows).length) return null;
+    const graph = await readGraph(this.manager, params.id);
+    return {
+      nodes: graph.nodes.map(({ id, ...node }) => ({ ...node, clientId: id })),
+      edges: graph.edges.map(({ sourceNodeId, targetNodeId }) => ({
+        sourceClientId: sourceNodeId,
+        targetClientId: targetNodeId,
+      })),
+    };
+  }
+
+  async publish(input: SaveWorkflowInput, version: number, graph: GraphInput): Promise<SaveWorkflowResult> {
     const { ownerId, requestKey } = input;
-    const workflowId = input.kind === 'create' ? randomUUID() : input.workflowId;
-    if (input.kind === 'create') {
+    const workflowId = input.kind === 'revise' ? input.workflowId : randomUUID();
+    if (input.kind !== 'revise') {
       await this.manager.query('INSERT INTO app.workflows (id, owner_id, name) VALUES ($1, $2, $3)', [
         workflowId,
         ownerId,
@@ -353,7 +377,7 @@ export class WorkflowSaveRepository {
       version,
     ]);
     const nodeIds = new Map<string, string>();
-    const nodes = input.graph.nodes.map((node, ordinal) => {
+    const nodes = graph.nodes.map((node, ordinal) => {
       const id = randomUUID();
       nodeIds.set(node.clientId, id);
       return {
@@ -366,7 +390,7 @@ export class WorkflowSaveRepository {
         position_y: node.positionY,
       };
     });
-    const edges = input.graph.edges.map((edge, ordinal) => ({
+    const edges = graph.edges.map((edge, ordinal) => ({
       ordinal,
       source_node_id: nodeIds.get(edge.sourceClientId),
       target_node_id: nodeIds.get(edge.targetClientId),
@@ -442,6 +466,25 @@ export class WorkflowsRepository {
       [versionIds],
     );
     return mapCards(page, stepRow.array().parse(steps));
+  }
+
+  async changeMetadata(params: OwnerResourceParams, change: WorkflowChange): Promise<WorkflowMetadata | null> {
+    const assignments = {
+      rename: 'name = $3',
+      archive: 'archived_at = COALESCE(archived_at, CLOCK_TIMESTAMP())',
+      restore: 'archived_at = NULL',
+    };
+    // The existing archive trigger clears pins. Repeating an archive keeps the original timestamp.
+    const rows: unknown = await this.database.query(
+      `WITH updated AS (
+         UPDATE app.workflows SET ${assignments[change.kind]}
+         WHERE id = $1 AND owner_id = $2 ${change.kind === 'rename' ? 'AND archived_at IS NULL' : ''}
+         RETURNING id, name, created_at, archived_at, is_pinned
+       ) SELECT * FROM updated`,
+      change.kind === 'rename' ? [params.id, params.ownerId, change.name] : [params.id, params.ownerId],
+    );
+    const [row] = metadataRow.array().parse(rows);
+    return row ? { ...mapWorkflow(row), isPinned: row.is_pinned } : null;
   }
 
   async setPin(params: OwnerResourceParams, isPinned: boolean): Promise<boolean | null> {

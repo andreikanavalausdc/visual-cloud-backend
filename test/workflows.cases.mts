@@ -9,6 +9,7 @@ import workflowsAppModule from '../apps/workflows/src/app.module.js';
 import type workflowsConfig from '../apps/workflows/src/configs/schema.config.js';
 import workflowsDatabase from '../apps/workflows/src/configs/workflows-data-source.js';
 import { assertResponse, readOpenApi, responseSchema } from './openapi-response.mjs';
+import { verifyWorkflowCopy } from './workflow-copy.cases.mjs';
 import { readWorkflowPage, verifyWorkflowPagination } from './workflow-list.cases.mjs';
 import { verifyWorkflowPinMigration } from './workflow-pin-migration.cases.mjs';
 
@@ -475,7 +476,13 @@ export async function registerWorkflowCases(t: TestContext, settings: TestSettin
     const { get } = z
       .object({ get: z.object({ parameters: z.array(z.object({ name: z.string() })) }) })
       .parse(paths[route]);
-    assert.deepEqual(get.parameters.map((param) => param.name).sort(), ['cursor', 'pinned_only', 'q', 'sort']);
+    assert.deepEqual(get.parameters.map((param) => param.name).sort(), [
+      'archived_only',
+      'cursor',
+      'pinned_only',
+      'q',
+      'sort',
+    ]);
     assertResponse(responseSchema(paths, route, 'get', 200), await (await read('workflows')).json());
   });
 
@@ -576,6 +583,96 @@ export async function registerWorkflowCases(t: TestContext, settings: TestSettin
     assert.equal(restored?.is_pinned, false);
   });
 
+  await t.test('BE-14.4 owner metadata changes preserve versions and clear pins on archive', async () => {
+    assert.ok(first);
+    const id = first.workflow.id;
+    const path = 'workflows/' + id;
+    const historyPath = 'workflow-versions/' + first.version.id;
+    const original: unknown = await (await read(historyPath)).json();
+    const paths = await readOpenApi(origin);
+    const detail = async () =>
+      z
+        .object({
+          name: z.string(),
+          archived_at: z.iso.datetime().nullable(),
+          is_pinned: z.boolean(),
+          capabilities: z.object({ workflow_management: z.literal(true) }),
+          latest_version: z.object({ id: z.uuid(), version: z.number() }),
+        })
+        .parse(await (await read(path)).json());
+    const before = await detail();
+    const change = async (action: string, body: object = {}) => {
+      const response = await save(path + '/' + action, body);
+      assert.equal(response.status, 200);
+      assert.equal(response.headers.get('cache-control'), 'no-store');
+      const result: unknown = await response.json();
+      assertResponse(responseSchema(paths, '/api/v1/workflows/{id}/' + action, 'post', 200), result);
+      return z
+        .object({
+          id: z.literal(id),
+          name: z.string(),
+          archived_at: z.iso.datetime().nullable(),
+          is_pinned: z.boolean(),
+        })
+        .parse(result);
+    };
+    const name = 'Обновлённый отчёт';
+    for (const action of ['rename', 'archive', 'restore']) {
+      const body = action === 'rename' ? { name } : {};
+      const url = path + '/' + action;
+      assert.equal((await error(await save(url, body, ''), 401)).code, 'AUTH_REQUIRED');
+      assert.equal(
+        (await error(await save(url, body, cookie, 'https://other.example.test'), 403)).code,
+        'ORIGIN_FORBIDDEN',
+      );
+      assert.equal((await error(await save(url, body, otherCookie), 404)).code, 'RESOURCE_UNAVAILABLE');
+      assert.equal(
+        (await error(await save('workflows/' + randomUUID() + '/' + action, body), 404)).code,
+        'RESOURCE_UNAVAILABLE',
+      );
+      assert.equal((await error(await save(url, { ...body, owner_id: randomUUID() }), 400)).code, 'INVALID_REQUEST');
+    }
+    for (const bad of ['', ' ', 'x'.repeat(121), '\0', null, 123]) {
+      assert.equal((await error(await save(path + '/rename', { name: bad }), 400)).code, 'INVALID_REQUEST');
+    }
+    const url = origin + '/api/v1/' + path;
+    const headers = { Cookie: cookie, Origin: config.APP_ORIGIN };
+    const invalid = await fetch(url + '/archive', { method: 'POST', headers, body: 'ignored text' });
+    assert.equal((await error(invalid, 400)).code, 'INVALID_REQUEST');
+    assert.deepEqual(await detail(), before);
+    assert.equal((await save(path + '/pin', { is_pinned: true })).status, 200);
+    assert.equal((await fetch(url + '/restore', { method: 'POST', headers })).status, 200);
+    const renamed = await change('rename', { name: '  ' + name + '  ' });
+    assert.deepEqual(renamed, { id, name, is_pinned: true, archived_at: null });
+    assert.deepEqual(await detail(), { ...before, name, is_pinned: true });
+    assert.equal((await readWorkflowPage(read, { pinned_only: 'true', q: name })).items[0]?.id, id);
+    const archived = await change('archive');
+    assert.ok(archived.archived_at);
+    assert.deepEqual(await change('archive'), archived);
+    assert.equal(archived.is_pinned, false);
+    assert.deepEqual(await detail(), { ...before, name, archived_at: archived.archived_at });
+    const filter = { q: name, archived_only: 'true' };
+    assert.equal((await readWorkflowPage(read, filter)).items[0]?.id, id);
+    assert.equal((await readWorkflowPage(read, filter, otherCookie)).items.length, 0);
+    assert.equal((await readWorkflowPage(read, { q: name })).items.length, 0);
+    assert.equal((await readWorkflowPage(read, { pinned_only: 'true' })).items.length, 0);
+    assert.equal((await save(path + '/rename', { name: 'Blocked' })).status, 404);
+    assert.equal(
+      (await save(path + '/versions', { request_key: randomUUID(), base_version_id: before.latest_version.id, graph }))
+        .status,
+      404,
+    );
+    assert.deepEqual(await (await read(historyPath)).json(), original);
+    assert.equal((await read('workflow-saves/' + create.request_key)).status, 200);
+    const restored = await change('restore');
+    assert.deepEqual(restored, { ...renamed, is_pinned: false });
+    assert.deepEqual(await change('restore'), restored);
+    assert.equal((await readWorkflowPage(read, filter)).items.length, 0);
+    assert.equal((await readWorkflowPage(read, { q: name })).items[0]?.id, id);
+    await change('rename', { name: before.name });
+    assert.deepEqual(await detail(), before);
+  });
+
   await t.test('BE-14.2 lists, filters and paginates only workflows owned by the active user', async (context) => {
     assert.ok(first);
     await verifyWorkflowPagination(
@@ -588,6 +685,10 @@ export async function registerWorkflowCases(t: TestContext, settings: TestSettin
       save,
     );
   });
+
+  await t.test('BE-14.4 copies a selected published version once and isolates its graph', () =>
+    verifyWorkflowCopy({ read, save, saved, error, otherCookie, graph, origin }),
+  );
 
   await t.test('logout revokes access to workflow lists', async () => {
     await settings.logout();
