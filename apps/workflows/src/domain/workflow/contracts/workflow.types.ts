@@ -70,3 +70,9 @@ export interface WorkflowGraph {
 export interface WorkflowListItem extends Workflow {
   latestVersion: VersionSummary | null;
 }
+
+export interface WorkflowCard extends WorkflowListItem {
+  inputKind: 'CSV' | 'IMAGE' | null;
+  operationCodes: string[];
+  sortKey: string;
+}

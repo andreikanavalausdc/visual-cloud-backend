@@ -45,6 +45,12 @@ export interface WorkflowListItemRTO extends WorkflowRTO {
   latest_version: VersionSummaryRTO | null;
 }
 
+export interface WorkflowCardRTO extends WorkflowListItemRTO {
+  input_kind: 'CSV' | 'IMAGE' | null;
+  node_count: number;
+  operation_codes: string[];
+}
+
 export interface SavedVersionRTO extends WorkflowVersionRTO {
   graph: WorkflowGraphRTO;
   operations: OperationRTO[];

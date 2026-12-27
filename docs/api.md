@@ -31,12 +31,37 @@ the original cookie. Expect `200 → 200 → 204 → 401`.
 | Route                                     | Behavior                                                                           |
 | ----------------------------------------- | ---------------------------------------------------------------------------------- |
 | `GET /api/v1/operations`                  | Defaults to CSV. Use `?input_kind=IMAGE` to list Resize and Export image.          |
-| `GET /api/v1/workflows?cursor=...`        | Lists the current owner's workflows with a cursor and their latest versions.       |
+| `GET /api/v1/workflows`                   | Lists the owner's workflows. Accepts optional `q`, `sort` and `cursor`.            |
 | `GET /api/v1/workflows/:id`               | Returns workflow details and the latest published version summary.                 |
 | `GET /api/v1/workflow-versions/:id`       | Returns the exact published graph and operation contracts referenced by its nodes. |
 | `POST /api/v1/workflows`                  | Accepts `{request_key, name, graph}` and publishes version 1.                      |
 | `POST /api/v1/workflows/:id/versions`     | Accepts `{request_key, base_version_id, graph}` and publishes the next version.    |
 | `GET /api/v1/workflow-saves/:request_key` | Returns the saved result as `{state: "SUCCEEDED", result}` once committed.         |
+
+### Listing workflows
+
+`GET /api/v1/workflows?q=orders&sort=name_asc` returns `{items, next_cursor}` with up to 50 entries for the session
+owner. Search runs before pagination. The server trims `q` (maximum 120 characters after trimming). A blank query
+matches everything. Search matches a literal substring of the name ignoring case, including literal `%`, `_` and `\`.
+
+| Sort values                             | Primary key                                                             |
+| --------------------------------------- | ----------------------------------------------------------------------- |
+| `created_desc` (default), `created_asc` | Creation timestamp with PostgreSQL precision                            |
+| `name_asc`, `name_desc`                 | Lowercase name in PostgreSQL 17 `pg_c_utf8` order                       |
+| `steps_asc`, `steps_desc`               | Number of nodes in the latest published version, zero without a version |
+
+Ties use the workflow UUID in the same direction. Repeat the same query with `cursor` set to the URL-encoded
+`next_cursor` until it is null. A request without `q` or `sort` retains the original UUID cursor. If either is supplied,
+the cursor is opaque and bound to the owner, trimmed query and effective sort. Reset it on changes. Invalid query
+values, malformed tokens and incompatible cursors return HTTP 400 with `INVALID_REQUEST`. Each page reads current data.
+Restart pagination after changes that can move rows in the selected order.
+
+Each item retains `id`, `name`, `created_at`, `archived_at` and `latest_version` (id, version, created_at or null).
+The list adds `input_kind` (CSV or IMAGE), `node_count` and `operation_codes`. Codes follow the edges from the root,
+preserving repeated operations such as `["validate", "filter", "filter", "export"]`. With no published version those
+fields are `null`, `0` and `[]`. Node parameters and files are excluded. The detail endpoint is unchanged.
+
+### Reading and saving graphs
 
 Use the session cookie from Auth. Save requests also require a matching `Origin` header. The graph contains `nodes`
 with `client_id`, `operation_version_id`, `title`, `parameters`, `position_x`, and `position_y`, and `edges`

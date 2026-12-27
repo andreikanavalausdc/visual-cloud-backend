@@ -2,11 +2,14 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import type { TestContext } from 'node:test';
 
+import { DataSource } from 'typeorm';
 import { z } from 'zod';
 
 import workflowsAppModule from '../apps/workflows/src/app.module.js';
 import type workflowsConfig from '../apps/workflows/src/configs/schema.config.js';
 import workflowsDatabase from '../apps/workflows/src/configs/workflows-data-source.js';
+import { assertResponse, readOpenApi, responseSchema } from './openapi-response.mjs';
+import { readWorkflowPage, verifyWorkflowPagination } from './workflow-list.cases.mjs';
 
 const operationResponse = z.object({
   id: z.uuid(),
@@ -350,6 +353,15 @@ export async function registerWorkflowCases(t: TestContext, settings: TestSettin
       .object({ latest_version: z.object({ id: z.uuid() }) })
       .parse(await (await read('workflows/' + first.workflow.id)).json());
     assert.equal(detail.latest_version.id, second.version.id);
+    await database.query('INSERT INTO app.workflow_versions (id, workflow_id, version) VALUES ($1, $2, 3)', [
+      randomUUID(),
+      first.workflow.id,
+    ]);
+    const [listed] = (await readWorkflowPage(read)).items;
+    assert.equal(listed?.latest_version?.id, second.version.id);
+    assert.equal(listed?.latest_version?.version, 2);
+    assert.equal(listed?.node_count, 1);
+    assert.deepEqual(listed?.operation_codes, ['export']);
     assert.deepEqual(await (await read('workflows', otherCookie)).json(), { items: [], next_cursor: null });
     for (const resource of [
       'workflows/' + first.workflow.id,
@@ -359,8 +371,6 @@ export async function registerWorkflowCases(t: TestContext, settings: TestSettin
       assert.equal((await error(await read(resource, otherCookie), 404)).code, 'RESOURCE_UNAVAILABLE');
     }
     assert.equal((await error(await save(path, revise, otherCookie), 404)).code, 'RESOURCE_UNAVAILABLE');
-    await settings.logout();
-    assert.equal((await error(await read('workflows'), 401)).code, 'AUTH_REQUIRED');
   });
 
   await t.test('publishes the maximum-length chain with 30 blocks', async () => {
@@ -379,5 +389,96 @@ export async function registerWorkflowCases(t: TestContext, settings: TestSettin
     );
     assert.equal(result.graph.nodes.length, 30);
     assert.equal(result.graph.edges.length, 29);
+    const page = await readWorkflowPage(read, {}, otherCookie);
+    assert.equal(page.items.length, 1);
+    assert.equal(page.items[0]?.id, result.workflow.id);
+    assert.equal(page.items[0]?.node_count, 30);
+    assert.deepEqual(page.items[0]?.operation_codes, Array<string>(30).fill('export'));
+  });
+
+  await t.test(
+    'BE-14.1 lists published CSV and IMAGE operations in edge order and handles unversioned workflows',
+    async () => {
+      const csv = await saved(
+        await save('workflows', {
+          request_key: randomUUID(),
+          name: 'Orders',
+          graph: {
+            nodes: [
+              node('export', { delimiter: ',' }),
+              node('filter', { column: 'price', operator: 'LT', value: 100 }, 'upper'),
+              node('validate', { required_columns: ['price'] }),
+              node('filter', { column: 'price', operator: 'GT', value: 10 }, 'lower'),
+            ],
+            edges: [edge('upper', 'export'), edge('validate', 'lower'), edge('lower', 'upper')],
+          },
+        }),
+      );
+      const catalog = z
+        .object({
+          items: z.object({ id: z.uuid(), code: z.string(), input_kind: z.literal('IMAGE') }).array(),
+        })
+        .parse(await (await read('operations?input_kind=IMAGE')).json());
+      function imageNode(code: string, parameters: object) {
+        const operation = catalog.items.find((item) => item.code === code);
+        assert.ok(operation);
+        return {
+          client_id: code,
+          operation_version_id: operation.id,
+          title: code,
+          parameters,
+          position_x: 0,
+          position_y: 0,
+        };
+      }
+      const image = await saved(
+        await save('workflows', {
+          request_key: randomUUID(),
+          name: 'Photos',
+          graph: {
+            nodes: [imageNode('resize', { max_width: 100, max_height: 80 }), imageNode('export', { format: 'PNG' })],
+            edges: [edge('resize', 'export')],
+          },
+        }),
+      );
+      const emptyId = randomUUID();
+      await database.query(
+        'INSERT INTO app.workflows (id, owner_id, name) SELECT $1, owner_id, $2 FROM app.workflows WHERE id = $3',
+        [emptyId, 'Empty', csv.workflow.id],
+      );
+      const { items } = await readWorkflowPage(read);
+      for (const [id, input, codes] of [
+        [csv.workflow.id, 'CSV', ['validate', 'filter', 'filter', 'export']],
+        [image.workflow.id, 'IMAGE', ['resize', 'export']],
+        [emptyId, null, []],
+      ] satisfies [string, string | null, string[]][]) {
+        const item = items.find((entry) => entry.id === id);
+        assert.ok(item);
+        assert.equal(item.input_kind, input);
+        assert.equal(item.node_count, codes.length);
+        assert.deepEqual(item.operation_codes, codes);
+        if (id === emptyId) assert.equal(item.latest_version, null);
+      }
+    },
+  );
+
+  await t.test('the OpenAPI list contract covers populated and unversioned workflows', async () => {
+    const paths = await readOpenApi(origin);
+    const route = '/api/v1/workflows';
+    const { get } = z
+      .object({ get: z.object({ parameters: z.array(z.object({ name: z.string() })) }) })
+      .parse(paths[route]);
+    assert.deepEqual(get.parameters.map((param) => param.name).sort(), ['cursor', 'q', 'sort']);
+    assertResponse(responseSchema(paths, route, 'get', 200), await (await read('workflows')).json());
+  });
+
+  await t.test('BE-14.2 lists, filters and paginates only workflows owned by the active user', async (context) => {
+    assert.ok(first);
+    await verifyWorkflowPagination(context, database, app.get(DataSource).logger, read, otherCookie, first.workflow.id);
+  });
+
+  await t.test('logout revokes access to workflow lists', async () => {
+    await settings.logout();
+    assert.equal((await error(await read('workflows'), 401)).code, 'AUTH_REQUIRED');
   });
 }
