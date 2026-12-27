@@ -1,10 +1,10 @@
 import { Injectable } from '@nestjs/common';
 
 import type { SaveWorkflowInput } from '../contracts/inputs/save-workflow.input';
-import type { ListWorkflowsParams, OwnerResourceParams } from '../contracts/params/workflow.params';
+import type { ListWorkflowsParams, OwnerResourceParams, WorkflowChange } from '../contracts/params/workflow.params';
 import type { SaveWorkflowResult } from '../contracts/results/save-workflow.result';
 import type { SavedWorkflowVersionResult } from '../contracts/results/saved-workflow-version.result';
-import type { OperationVersion, WorkflowCard, WorkflowListItem } from '../contracts/workflow.types';
+import type { OperationVersion, WorkflowCard, WorkflowListItem, WorkflowMetadata } from '../contracts/workflow.types';
 import { RequestKeyConflictError, VersionConflictError, WorkflowUnavailableError } from '../exceptions/workflow.error';
 import { validateGraph } from '../helpers/validate-graph.helper';
 import { workflowCursor } from '../helpers/workflow-cursor.helper';
@@ -25,6 +25,12 @@ export class WorkflowsService {
     const items = rows.slice(0, pageSize);
     const last = items.at(-1);
     return { items, nextCursor: rows.length > pageSize && last ? workflowCursor(params, last) : null };
+  }
+
+  async changeMetadata(params: OwnerResourceParams, change: WorkflowChange): Promise<WorkflowMetadata> {
+    const result = await this.workflows.changeMetadata(params, change);
+    if (!result) throw new WorkflowUnavailableError();
+    return result;
   }
 
   async setPin(params: OwnerResourceParams, isPinned: boolean): Promise<boolean> {
@@ -79,9 +85,14 @@ export class WorkflowsService {
         version = latest.version + 1;
       }
 
-      const operations = await transaction.findOperations(input.graph.nodes.map((node) => node.operationVersionId));
-      validateGraph(input.graph, operations);
-      return transaction.publish(input, version);
+      const graph =
+        input.kind === 'copy'
+          ? await transaction.copySource({ ownerId: input.ownerId, id: input.sourceVersionId })
+          : input.graph;
+      if (!graph) throw new WorkflowUnavailableError();
+      const operations = await transaction.findOperations(graph.nodes.map((node) => node.operationVersionId));
+      validateGraph(graph, operations);
+      return transaction.publish(input, version, graph);
     });
   }
 }

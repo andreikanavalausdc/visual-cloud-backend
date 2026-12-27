@@ -264,7 +264,12 @@ await test('BE-03 Users and Auth over HTTP with isolated PostgreSQL databases', 
     assert.equal(response.headers.get('access-control-allow-origin'), browserOrigin);
     cookie = sessionCookie(response);
     const body: unknown = await response.json();
-    const profile = z.object({ user: z.unknown(), capabilities: z.object({ registration: z.boolean() }) }).parse(body);
+    const profile = z
+      .object({
+        user: z.unknown(),
+        capabilities: z.object({ registration: z.boolean(), workflow_management: z.literal(true) }),
+      })
+      .parse(body);
     assert.deepEqual(profile.user, publicProfile);
     assert.equal(profile.capabilities.registration, false);
     const token = cookie.slice(cookie.indexOf('=') + 1);

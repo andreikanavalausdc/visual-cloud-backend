@@ -46,8 +46,11 @@ export interface WorkflowPinRTO {
   is_pinned: boolean;
 }
 
-export interface WorkflowListItemRTO extends WorkflowRTO {
+export interface WorkflowMetadataRTO extends WorkflowRTO {
   is_pinned: boolean;
+}
+
+export interface WorkflowListItemRTO extends WorkflowMetadataRTO {
   latest_version: VersionSummaryRTO | null;
 }
 

@@ -16,7 +16,7 @@ const versionResponse = z.object({
   graph: workflowGraph,
   operations: publishedOperation.array(),
 });
-const workflowResponse = z.object({ id: z.uuid(), name: z.string() });
+const workflowResponse = z.object({ id: z.uuid(), name: z.string(), archived_at: z.iso.datetime().nullable() });
 
 @Injectable()
 export class WorkflowsClient {
@@ -36,7 +36,7 @@ export class WorkflowsClient {
       headers,
       signal: AbortSignal.timeout(3000),
     });
-    if (!workflow || workflow.id !== version.workflow_id) {
+    if (!workflow || workflow.id !== version.workflow_id || workflow.archived_at !== null) {
       throw new RunUnavailableError();
     }
     return {

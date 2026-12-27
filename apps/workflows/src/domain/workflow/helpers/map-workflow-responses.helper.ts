@@ -34,7 +34,7 @@ export function mapOperationToRTO(operation: OperationVersion): OperationRTO {
   };
 }
 
-function mapWorkflowToRTO(workflow: Workflow): WorkflowRTO {
+export function mapWorkflowToRTO(workflow: Workflow): WorkflowRTO {
   return {
     id: workflow.id,
     name: workflow.name,

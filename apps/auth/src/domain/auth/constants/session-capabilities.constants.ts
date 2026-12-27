@@ -2,7 +2,7 @@ import { maxFileBytes } from '../../../../../../libs/shared/src/contracts/file-m
 import { imageFormat, maxImagePixels } from '../../../../../../libs/shared/src/contracts/image.contract';
 export const sessionFeatureFlags = {
   registration: false,
-  workflow_management: false,
+  workflow_management: true,
   history: false,
   detailed_measurements: false,
   cancellation: false,
