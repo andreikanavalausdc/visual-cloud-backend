@@ -1,6 +1,10 @@
 import type { ForecastAlternative } from '../../../selection/contracts/selection.types';
 
-export interface ForecastSetRTO {
+type RecommendationRTO =
+  | { recommended_priority: ForecastAlternative['priority']; recommendation_reason: string }
+  | { recommended_priority: null; recommendation_reason: null };
+
+export type ForecastSetRTO = RecommendationRTO & {
   id: string;
   workflow_version_id: string;
   input_upload_id: string;
@@ -20,4 +24,4 @@ export interface ForecastSetRTO {
     launch_allowed: boolean;
     blocking_reason: ForecastAlternative['blockingReason'];
   }[];
-}
+};
