@@ -6,7 +6,11 @@ import type { CookieOptions, Request, Response } from 'express';
 import { RequestError } from '../../../../../../libs/bootstrap/src/http';
 import { ApiHttpError } from '../../../../../../libs/bootstrap/src/swagger';
 import { sessionCookieName } from '../../../../../../libs/shared/src/contracts/session-cookie';
-import { credentialsSchema, registrationSchema } from '../../../../../../libs/shared/src/contracts/users.contract';
+import {
+  credentialsSchema,
+  profileUpdateSchema,
+  registrationSchema,
+} from '../../../../../../libs/shared/src/contracts/users.contract';
 import { WebController } from '../../../../../../libs/shared/src/decorators/web-controller.decorator';
 import type { AuthEnvironment } from '../../../configs/schema.config';
 import { AUTH_SETTINGS } from '../../../modules/users-client/services/users-client.service';
@@ -15,6 +19,7 @@ import type { SessionRTO } from '../contracts/rto/session.rto';
 import {
   ApiAuthLogin,
   ApiAuthLogout,
+  ApiAuthProfile,
   ApiAuthRegister,
   ApiAuthRegistration,
   ApiAuthSession,
@@ -99,6 +104,20 @@ export class AuthController {
   @ApiAuthSession()
   async session(@Req() request: Request): Promise<SessionRTO> {
     const user = await this.auth.session(this.readToken(request)).catch(toAuthHttpError);
+    return { user, capabilities: this.capabilities() };
+  }
+
+  @Post('profile')
+  @HttpCode(200)
+  @Header('Cache-Control', 'no-store')
+  @ApiAuthProfile()
+  async updateProfile(@Body() payload: unknown, @Req() request: Request): Promise<SessionRTO> {
+    this.requireBrowserOrigin(request);
+    const token = this.readToken(request);
+    if (!token) throw new RequestError('AUTH_REQUIRED');
+    const changes = profileUpdateSchema.safeParse(payload);
+    if (!changes.success) throw new RequestError('INVALID_REQUEST');
+    const user = await this.auth.updateProfile(token, changes.data).catch(toAuthHttpError);
     return { user, capabilities: this.capabilities() };
   }
 

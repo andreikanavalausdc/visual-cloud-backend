@@ -18,6 +18,7 @@ import usersDatabase from '../apps/users/src/configs/users-data-source.js';
 import account from '../apps/users/src/domain/user/entities/user.schema.js';
 import accountPassword from '../apps/users/src/modules/password-hashing/password.js';
 import databaseConfig from '../libs/shared/src/configs/database.config.js';
+import { verifyProfile } from './profile.cases.mjs';
 import { registerWorkflowCases } from './workflows.cases.mjs';
 
 const browserOrigin = 'http://127.0.0.1:3800';
@@ -129,10 +130,37 @@ await test('BE-03 Users and Auth over HTTP with isolated PostgreSQL databases', 
   await usersAdmin.query('GRANT USAGE ON SCHEMA app TO ' + usersRole.username);
   await usersAdmin.query('GRANT SELECT ON app.users TO ' + usersRole.username);
   const profiles = usersAdmin.getRepository(account.userSchema);
-  await profiles.insert({
-    ...publicProfile,
-    passwordHash: await accountPassword.hashPassword(password),
-    isActive: true,
+  const passwordHash = await accountPassword.hashPassword(password);
+  await usersAdmin.query('INSERT INTO app.users (id,email,username,password_hash) VALUES ($1,$2,$3,$4)', [
+    publicProfile.id,
+    publicProfile.email,
+    publicProfile.username,
+    passwordHash,
+  ]);
+  await t.test('BE-14.5 upgrades existing accounts without direct writes or public profile grants', async () => {
+    const sql = await readFile('docker/postgres/users-profile.sql', 'utf8');
+    await usersAdmin.query(sql);
+    await usersAdmin.query('GRANT EXECUTE ON FUNCTION app.update_profile(uuid,jsonb) TO ' + usersRole.username);
+    await usersAdmin.query(sql);
+    const privileges: unknown = await usersAdmin.query(
+      `SELECT has_any_column_privilege($1, 'app.users', 'UPDATE') AS can_update,
+              has_table_privilege($1, 'app.users', 'INSERT') AS can_insert,
+              has_function_privilege($1, 'app.update_profile(uuid,jsonb)', 'EXECUTE') AS can_edit,
+              has_function_privilege($2, 'app.update_profile(uuid,jsonb)', 'EXECUTE') AS other_role`,
+      [usersRole.username, authRole.username],
+    );
+    assert.deepEqual(privileges, [{ can_update: false, can_insert: false, can_edit: true, other_role: false }]);
+    assert.deepEqual(await profiles.findOneByOrFail({ id: publicProfile.id }), {
+      ...publicProfile,
+      isActive: true,
+      displayName: null,
+      avatarColor: null,
+    });
+    for (const invalid of [{ avatar_color: 'yellow' }, { display_name: 'a\nb' }, { display_name: '😀'.repeat(21) }]) {
+      await assert.rejects(usersAdmin.query('SELECT * FROM app.update_profile($1,$2)', [publicProfile.id, invalid]), {
+        code: '23514',
+      });
+    }
   });
 
   const authData = await authDatabase.authDataSource(authDatabaseSettings).initialize();
@@ -187,6 +215,7 @@ await test('BE-03 Users and Auth over HTTP with isolated PostgreSQL databases', 
     assert.deepEqual(Object.keys(auth.paths).sort(), [
       '/api/v1/auth/login',
       '/api/v1/auth/logout',
+      '/api/v1/auth/profile',
       '/api/v1/auth/register',
       '/api/v1/auth/registration',
       '/api/v1/auth/session',
@@ -196,6 +225,9 @@ await test('BE-03 Users and Auth over HTTP with isolated PostgreSQL databases', 
     for (const status of [204, 400, 403, 404, 409, 429]) assert.ok(signup?.[status]);
     assert.ok(z.object({ headers: z.object({ 'Retry-After': z.object({}) }) }).safeParse(signup?.['429']).success);
     assert.deepEqual(auth.paths['/api/v1/auth/session']?.get?.security, [{ session: [] }]);
+    assert.deepEqual(auth.paths['/api/v1/auth/profile']?.post?.security, [{ session: [] }]);
+    const profile = auth.paths['/api/v1/auth/profile']?.post?.responses;
+    for (const status of [200, 400, 401, 403, 413, 503]) assert.ok(profile?.[status]);
     assert.deepEqual(Object.keys(auth.paths['/api/v1/auth/logout']?.post?.responses ?? {}).sort(), [
       '204',
       '403',
@@ -212,9 +244,11 @@ await test('BE-03 Users and Auth over HTTP with isolated PostgreSQL databases', 
       '/internal/v1/users/register',
       '/internal/v1/users/verify-credentials',
       '/internal/v1/users/{id}',
+      '/internal/v1/users/{id}/profile',
     ]);
     assert.deepEqual(users.paths['/internal/v1/users/register']?.post?.security, [{ 'users-internal': [] }]);
     assert.deepEqual(users.paths['/internal/v1/users/{id}']?.get?.security, [{ 'users-internal': [] }]);
+    assert.deepEqual(users.paths['/internal/v1/users/{id}/profile']?.post?.security, [{ 'users-internal': [] }]);
   });
 
   const signup = {
@@ -320,6 +354,12 @@ await test('BE-03 Users and Auth over HTTP with isolated PostgreSQL databases', 
 
     const active = sessionCookie(await authFetch('login', init));
     await profiles.update({ id: publicProfile.id }, { isActive: false });
+    const denied = await authFetch('profile', {
+      ...jsonBody({ display_name: 'Inactive' }),
+      headers: { Origin: browserOrigin, 'Content-Type': 'application/json', Cookie: active },
+    });
+    assert.equal(await errorCode(denied, 401), 'AUTH_REQUIRED');
+    assert.equal((await profiles.findOneByOrFail({ id: publicProfile.id })).displayName, null);
     assert.equal(await errorCode(await authFetch('session', { headers: { Cookie: active } }), 401), 'AUTH_REQUIRED');
     assert.equal(await sessions.count(), 0);
     assert.equal(await errorCode(await authFetch('login', init), 401), 'INVALID_CREDENTIALS');
@@ -415,13 +455,24 @@ await test('BE-03 Users and Auth over HTTP with isolated PostgreSQL databases', 
     },
   );
 
+  await profiles.update({ id: publicProfile.id }, { isActive: true });
+  await verifyProfile(t, {
+    authOrigin,
+    usersOrigin,
+    browserOrigin,
+    credentials,
+    otherCredentials: signup,
+    internalToken,
+  });
+  assert.deepEqual(await usersAdmin.query('SELECT password_hash FROM app.users WHERE id=$1', [publicProfile.id]), [
+    { password_hash: passwordHash },
+  ]);
+
   await t.test('BE-04 Workflows over HTTP with real Users, Auth and PostgreSQL', async (workflowTests) => {
     const database = 'be04_workflows_' + suffix;
     await admin.query('CREATE DATABASE ' + database + ' OWNER ' + authRole.username);
     createdDatabases.push(database);
     await admin.query('REVOKE CONNECT ON DATABASE ' + database + ' FROM PUBLIC');
-    await profiles.update({ id: publicProfile.id }, { isActive: true });
-
     const owner = sessionCookie(await authFetch('login', jsonBody(credentials)));
     const login = await authFetch('login', jsonBody({ email: signup.email, password: signup.password }));
     assert.equal(login.status, 200);

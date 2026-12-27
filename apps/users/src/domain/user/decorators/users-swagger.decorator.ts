@@ -4,6 +4,7 @@ import { ApiBody, ApiOkResponse, ApiOperation, ApiParam } from '@nestjs/swagger'
 import { ApiHttpError } from '../../../../../../libs/bootstrap/src/swagger';
 import {
   credentialsOpenApiSchema,
+  profileUpdateOpenApiSchema,
   registrationOpenApiSchema,
   userReplyOpenApiSchema,
 } from '../../../../../../libs/shared/src/contracts/users.openapi';
@@ -29,6 +30,19 @@ export function ApiVerifyCredentials(): MethodDecorator {
     }),
     ApiBody({ schema: credentialsOpenApiSchema }),
     ApiOperation({ summary: 'Verify credentials for an active account' }),
+  );
+}
+
+export function ApiUpdateProfile(): MethodDecorator {
+  return applyDecorators(
+    ApiHttpError('REQUEST_TOO_LARGE'),
+    ApiOkResponse({
+      description: 'Updated profile, or a null user for an inactive or missing account.',
+      schema: userReplyOpenApiSchema,
+    }),
+    ApiBody({ schema: profileUpdateOpenApiSchema }),
+    ApiParam({ name: 'id', schema: { type: 'string', format: 'uuid' } }),
+    ApiOperation({ summary: 'Apply profile changes for a session validated by Auth' }),
   );
 }
 

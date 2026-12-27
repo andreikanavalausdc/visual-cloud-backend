@@ -1,5 +1,7 @@
 import type { SchemaObject } from '@nestjs/swagger';
 
+import { avatarColor } from './user-profile';
+
 export const credentialsOpenApiSchema: SchemaObject = {
   type: 'object',
   additionalProperties: false,
@@ -39,6 +41,23 @@ export const registrationOpenApiSchema: SchemaObject = {
   },
 };
 
+const displayName: SchemaObject = {
+  type: 'string',
+  minLength: 1,
+  maxLength: 40,
+  description: 'Single line, trimmed, up to 40 UTF-16 code units.',
+};
+
+export const profileUpdateOpenApiSchema: SchemaObject = {
+  type: 'object',
+  additionalProperties: false,
+  minProperties: 1,
+  properties: {
+    display_name: { ...displayName, nullable: true },
+    avatar_color: { type: 'string', nullable: true, enum: [...avatarColor.options, null] },
+  },
+};
+
 export const publicUserOpenApiSchema: SchemaObject = {
   type: 'object',
   additionalProperties: false,
@@ -47,6 +66,8 @@ export const publicUserOpenApiSchema: SchemaObject = {
     id: { type: 'string', format: 'uuid' },
     email: { type: 'string', minLength: 1 },
     username: { type: 'string', minLength: 1, maxLength: 100 },
+    display_name: displayName,
+    avatar_color: { type: 'string', enum: [...avatarColor.options] },
   },
 };
 

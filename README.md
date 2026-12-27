@@ -77,6 +77,25 @@ Users database owner with `USERS_DB_USERNAME` set to the Users service role. Use
 Keep the adjacent [function definition](docker/postgres/users-open-registration.sql) beside the script.
 To disable either feature, set its flag to `false` and restart the corresponding service.
 
+### Upgrading the Users schema for profiles
+
+Fresh Docker volumes install the profile columns and function automatically. For an existing Users database,
+apply this upgrade before starting the new Users build, including when registration is disabled.
+
+```sh
+docker compose --env-file envs/.env.db exec -T postgres sh -c 'psql -X -v ON_ERROR_STOP=1 --single-transaction --username "$POSTGRES_USER" --dbname "$USERS_DB_DATABASE" --file /opt/visual-cloud/postgres/install-profile.sql'
+```
+
+For managed PostgreSQL run [install-profile.sql](docker/postgres/install-profile.sql) with
+`psql -X -v ON_ERROR_STOP=1 --single-transaction` as the Users database owner. Keep
+[users-profile.sql](docker/postgres/users-profile.sql) beside it and set `USERS_DB_USERNAME` to the Users service
+role. Repeating the upgrade preserves profiles. The role receives execution rights on the profile function
+and retains read-only table access.
+
+Deploy Users and Auth together. Expose `POST /api/v1/auth/profile` through the same reverse proxy as login.
+Keep internal Users routes private. For a code rollback restore both services together and leave the additive
+schema in place. See [profile editing](docs/api.md#profile-editing) for the client contract.
+
 ### Foreground with Nx
 
 ```sh

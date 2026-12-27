@@ -270,6 +270,7 @@ await test(
     const USERS_INTERNAL_TOKEN = randomBytes(32).toString('base64url');
     const users = await provision(usersDatabase.usersDataSource, 0);
     await users.source.query(await readFile('docker/postgres/users.sql', 'utf8'));
+    await users.source.query(await readFile('docker/postgres/users-profile.sql', 'utf8'));
     const usersHttp = await usersApp.createUsersApp({ ...users.config, USERS_INTERNAL_TOKEN, APP_PORT: 3001 });
     apps.add(usersHttp);
     await usersHttp.listen(0, '127.0.0.1');

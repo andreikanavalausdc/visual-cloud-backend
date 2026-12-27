@@ -19,14 +19,42 @@ Uploads retains the file when metadata publication returns an uncertain result. 
 | `POST /api/v1/auth/register`    | Accepts JSON `{email, username, password}`. Returns `204` on success.                                                                    |
 | `POST /api/v1/auth/login`       | Accepts JSON `{email, password}`. Returns `200` with `{user, capabilities}` and sets a session cookie. Invalid credentials return `401`. |
 | `GET /api/v1/auth/session`      | Returns `200` with `{user, capabilities}` for an active session or `401 AUTH_REQUIRED`.                                                  |
+| `POST /api/v1/auth/profile`     | Updates the current profile and returns `200` with the updated `{user, capabilities}`.                                                   |
 | `POST /api/v1/auth/logout`      | Revokes the session, clears the cookie, and returns `204`.                                                                               |
 
-Registration, login and logout require an `Origin` header equal to `APP_ORIGIN`. Browser requests include credentials. The cookie
+Registration, login, profile changes and logout require an `Origin` header equal to `APP_ORIGIN`. Browser requests include credentials. The cookie
 lasts eight hours. With an HTTPS origin, Auth sets a `Secure`, host-only `__Host-vcp_session` cookie. HTTP is available
 for loopback development.
 
 For a manual check, log in, send the session cookie to the session route, log out, and repeat the session request with
 the original cookie. Expect `200 → 200 → 204 → 401`.
+
+### Profile editing
+
+Show editing controls when `capabilities.profile_editing === true`. Login, session and profile responses retain
+`user.id`, `user.email` and `user.username`. A customized user may also have `display_name` and `avatar_color`.
+Render the name as plain text. Use `user.display_name ?? user.username` and `user.avatar_color ?? 'violet'`
+for accounts without these settings.
+
+Send at least one of the following fields as JSON to `POST /api/v1/auth/profile`.
+
+```json
+{ "display_name": "Alex Morgan", "avatar_color": "mint" }
+```
+
+- `display_name` is trimmed and must contain 1–40 UTF-16 code units on a single line. Control characters,
+  isolated surrogates and blank names are rejected.
+- `avatar_color` accepts `violet`, `mint`, `blue`, `amber`, `rose` or `gray`. The client maps each key to its theme.
+- Omit a field to retain its current value. Send `null` to reset a field. Reset fields are absent from the returned
+  user. Separate concurrent changes to the two fields are preserved.
+
+Auth identifies the account from the existing session cookie. The response replaces the client's cached session
+without changing the token or its expiry. Other devices receive the updated values on their next session read
+or login. A missing, expired, revoked or inactive session returns 401. A missing or mismatched Origin returns 403.
+An empty object, extra keys (including identity or password fields), invalid names and unknown colors return 400.
+
+The [Users schema upgrade](../README.md#upgrading-the-users-schema-for-profiles) is required.
+Only Auth calls the token-protected `POST /internal/v1/users/{id}/profile` endpoint.
 
 ### Self-registration
 

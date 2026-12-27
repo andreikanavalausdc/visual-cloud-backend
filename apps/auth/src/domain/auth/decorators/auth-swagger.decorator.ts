@@ -11,6 +11,7 @@ import {
 import { ApiHttpError } from '../../../../../../libs/bootstrap/src/swagger';
 import {
   credentialsOpenApiSchema,
+  profileUpdateOpenApiSchema,
   registrationOpenApiSchema,
 } from '../../../../../../libs/shared/src/contracts/users.openapi';
 import { sessionOpenApiSchema } from '../contracts/openapi/session.openapi';
@@ -80,6 +81,24 @@ export function ApiAuthSession(): MethodDecorator {
     ApiOkResponse({ description: 'Current user and capabilities', schema: sessionOpenApiSchema }),
     ApiCookieAuth('session'),
     ApiOperation({ summary: 'Get the current session' }),
+  );
+}
+
+export function ApiAuthProfile(): MethodDecorator {
+  return applyDecorators(
+    ApiHttpError('SERVICE_UNAVAILABLE'),
+    ApiHttpError('REQUEST_TOO_LARGE'),
+    ApiHttpError('ORIGIN_FORBIDDEN'),
+    ApiHttpError('AUTH_REQUIRED'),
+    ApiHttpError('INVALID_REQUEST'),
+    ApiOkResponse({ description: 'Updated user and current capabilities', schema: sessionOpenApiSchema }),
+    ApiBody({ schema: profileUpdateOpenApiSchema }),
+    ApiCookieAuth('session'),
+    ApiOperation({
+      summary: 'Edit your display name or avatar color',
+      description:
+        'Requires the matching browser Origin. Send at least one field. Omit a field to keep it or send null to reset it. Unset fields are omitted from user.',
+    }),
   );
 }
 

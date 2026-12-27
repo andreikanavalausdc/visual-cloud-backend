@@ -1,9 +1,13 @@
 import { EntitySchema } from 'typeorm';
 
+import type { AvatarColor } from '../../../../../../libs/shared/src/contracts/user-profile';
+
 export interface User {
   id: string;
   email: string;
   username: string;
+  displayName: string | null;
+  avatarColor: AvatarColor | null;
   passwordHash?: string;
   isActive: boolean;
 }
@@ -16,6 +20,8 @@ export const userSchema = new EntitySchema<User>({
     id: { type: 'uuid', primary: true, generated: 'uuid' },
     email: { type: 'text' },
     username: { type: 'text' },
+    displayName: { name: 'display_name', type: 'text', nullable: true },
+    avatarColor: { name: 'avatar_color', type: 'text', nullable: true },
     passwordHash: { name: 'password_hash', type: 'text', select: false },
     isActive: { name: 'is_active', type: 'boolean' },
   },
