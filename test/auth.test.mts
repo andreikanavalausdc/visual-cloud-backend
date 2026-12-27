@@ -444,7 +444,11 @@ await test('BE-03 Users and Auth over HTTP with isolated PostgreSQL databases', 
     const profile = z
       .object({
         user: z.unknown(),
-        capabilities: z.object({ registration: z.boolean(), workflow_management: z.literal(true) }),
+        capabilities: z.object({
+          registration: z.boolean(),
+          workflow_management: z.literal(true),
+          cancellation: z.literal(false),
+        }),
       })
       .parse(body);
     assert.deepEqual(profile.user, publicProfile);
@@ -525,7 +529,10 @@ await test('BE-03 Users and Auth over HTTP with isolated PostgreSQL databases', 
 
   await authApp.close();
   apps.delete(authApp);
-  authApp = await authAppModule.createAuthApp({ ...authSettings, AUTH_SELF_REGISTRATION: 'true' }, transport);
+  authApp = await authAppModule.createAuthApp(
+    { ...authSettings, AUTH_SELF_REGISTRATION: 'true', RUNS_CANCELLATION: 'true' },
+    transport,
+  );
   apps.add(authApp);
   await authApp.listen(0, '127.0.0.1');
   authOrigin = await authApp.getUrl();
@@ -661,7 +668,7 @@ await test('BE-03 Users and Auth over HTTP with isolated PostgreSQL databases', 
     const session = await authFetch('session', { headers: { Cookie: other } });
     const registered = z.object({
       user: z.strictObject({ id: z.uuid(), email: z.literal(signup.email), username: z.literal(signup.username) }),
-      capabilities: z.object({ registration: z.literal(true) }),
+      capabilities: z.object({ registration: z.literal(true), cancellation: z.literal(true) }),
     });
     assert.deepEqual(registered.parse(await session.json()), registered.parse(await login.json()));
 

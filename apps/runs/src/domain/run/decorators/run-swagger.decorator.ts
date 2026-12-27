@@ -1,15 +1,18 @@
 import { applyDecorators } from '@nestjs/common';
 import {
+  ApiAcceptedResponse,
   ApiBadRequestResponse,
   ApiBody,
   ApiCreatedResponse,
   ApiHeader,
   ApiOkResponse,
+  ApiOperation,
+  ApiParam,
   ApiQuery,
 } from '@nestjs/swagger';
 
 import { ApiHttpError } from '../../../../../../libs/bootstrap/src/swagger';
-import { acceptedRunSchema, runSnapshotSchema } from '../contracts/openapi/run.openapi';
+import { acceptedRunSchema, cancellationRequestedSchema, runSnapshotSchema } from '../contracts/openapi/run.openapi';
 import { forecastSetOpenApiSchema, runNodeOpenApiSchema } from '../contracts/openapi/selection.openapi';
 import { runPriority } from '../contracts/run-status.types';
 
@@ -64,6 +67,33 @@ export function ApiCreateRun(): MethodDecorator {
     ApiBadRequestResponse({ description: 'Invalid run request' }),
     ApiOkResponse({ description: 'Existing run for the same request', schema: acceptedRunSchema }),
     ApiCreatedResponse({ description: 'Run accepted', schema: acceptedRunSchema }),
+  );
+}
+
+export function ApiCancelRun(): MethodDecorator {
+  return applyDecorators(
+    ApiOperation({
+      summary: 'Request cancellation of a run',
+      description:
+        'Requires a matching browser Origin. Omit the body or send {}. Repeating the request preserves its first timestamp. Follow GET or SSE for the final outcome. Completed work and measurements are retained.',
+    }),
+    ApiParam({ name: 'id', type: String, format: 'uuid' }),
+    ApiBody({ required: false, schema: { type: 'object', additionalProperties: false } }),
+    ApiHttpError('SERVICE_UNAVAILABLE'),
+    ApiHttpError('INTERNAL_ERROR'),
+    ApiHttpError('REQUEST_TOO_LARGE'),
+    ApiHttpError('RESOURCE_UNAVAILABLE'),
+    ApiHttpError('ORIGIN_FORBIDDEN'),
+    ApiHttpError('AUTH_REQUIRED'),
+    ApiBadRequestResponse({ description: 'INVALID_REQUEST. Supply a run UUID and no request fields.' }),
+    ApiAcceptedResponse({
+      description: 'Cancellation was requested. The run is still active.',
+      schema: cancellationRequestedSchema,
+    }),
+    ApiOkResponse({
+      description: 'Terminal snapshot. A run that already succeeded or failed keeps its actual outcome.',
+      schema: runSnapshotSchema,
+    }),
   );
 }
 

@@ -20,13 +20,58 @@ Workflows accepts a JSON request up to 256 KiB. The local adapter allows 257 KiB
 | `POST /api/v1/runs`                                             | Accepts `{workflow_version_id, input_upload_id, priority, request_key, forecast_id}`. Returns `201` for a new run, `200` for an identical replay, or `409 REQUEST_KEY_CONFLICT` if the request key is reused with changed launch parameters. |
 | `GET /api/v1/workflow-versions/:id/runs/by-request/:requestKey` | Restores an accepted run by request key within the session owner's workflow version.                                                                                                                                                         |
 | `GET /api/v1/runs/:id`                                          | Returns a consistent snapshot with its revision, the saved graph, block statuses, and registered file references.                                                                                                                            |
+| `POST /api/v1/runs/:id/cancel`                                  | Requests cancellation of an eligible run. Returns `202` while active and a `200` snapshot once terminal.                                                                                                                                     |
 | `GET /api/v1/runs/:id/events`                                   | Streams full versioned snapshots to the current session owner using Server-Sent Events.                                                                                                                                                      |
 | `GET /api/v1/runs/:runId/nodes/:nodeId`                         | Returns decisions, candidate configurations, the selected candidate, and actual attempts for the block.                                                                                                                                      |
 
-Both POST routes require a session cookie and matching `Origin`. A forecast lasts 10 minutes and applies to its owner,
+All public POST routes require a session cookie and matching `Origin`. A forecast lasts 10 minutes and applies to its owner,
 published workflow version, input upload, and active selection profile. A new run with an expired or mismatched forecast
 returns `409 FORECAST_STALE`. An accepted request remains replayable after expiry. Earlier local clients can still omit
 `forecast_id` or send `"local"`. Those requests select runtimes under the active profile.
+
+### Run cancellation
+
+The session's `capabilities.cancellation` advertises support for new runs. Use the owner's current
+`snapshot.capabilities.can_cancel` to show the action. It is true only for an opted-in run in
+`ACCEPTED` or `RUNNING` with no outstanding request.
+
+Send `POST /api/v1/runs/:id/cancel` with an empty body or `{}`. The run ID identifies the operation.
+
+- `202` returns `{run_id, status, cancel_requested_at}`. The server has durably saved the request.
+  Show cancellation in progress while the run is active. Repeating the request preserves the first timestamp
+  and revision. Continue listening to SSE or reload the snapshot via GET, including after a lost response.
+- `200` returns the full snapshot if the run has already finished, including when completion won the race.
+  Use the latest revision. Only `run.status === 'CANCELLED'` confirms cancellation.
+- `404` covers missing, foreign and ineligible runs created without cancellation support.
+  Session and browser origin checks apply even to retries.
+
+Runs serializes cancellation with claims and completion. Each state change records a revision and a replayable
+snapshot. A queued job cannot start after the request commits. A claimed executor checks before reading input,
+before processing it and before publishing output. Processing may continue until the next check. A publication
+already in flight can finish. A successful last step or a real failure keeps its outcome and any request timestamp.
+For a cancelled run, completed outputs remain in `intermediate_files`, `results` is empty and pending nodes
+become `SKIPPED` with reason `RUN_CANCELLED`. An interrupted active node and its attempt become `CANCELLED`.
+
+Runs checks Uploads for a committed output after a lost local reply and does not redispatch a cancelled request.
+An unconfirmed local attempt expires as an environment failure. AWS rejects late claims and only observes
+already claimed executions until a confirmed outcome or the delivery deadline. For a cancelled AWS job that
+no runtime claimed, Runs returns `204` with `X-Attempt-Cancelled: true` to a matching late claim. The executor
+can then close the waiting task with `CANCELLED`. An ordinary duplicate receives plain `204` and leaves the
+task untouched. If no executor receives the job, Step Functions can wait for its own timeout.
+Closing the browser or losing a connection never confirms cancellation.
+
+#### Rollout
+
+1. Apply Runs migration `1796515200016` (`npm run migrate:runs` locally). Deploy Auth and Runs with the feature off.
+2. Upgrade the local adapter and all AWS executors. Set the adapter's `RUNS_ORIGIN` to the loopback Runs origin.
+   Allow authenticated executor traffic to `POST /internal/v1/attempts/:id/cancellation` on the private proxy.
+   Keep this route off the public proxy. The adapter uses `LOCAL_EXECUTOR_TOKEN`, AWS uses `AWS_EXECUTOR_TOKEN`.
+   The environment must match the attempt. Only opted-in dispatches include `cancellation: true`.
+3. Route public `POST /api/v1/runs/:id/cancel` to Runs and deploy clients that understand `CANCELLED` in run,
+   node and attempt statuses, including idempotent launch responses, restored snapshots and SSE.
+4. Set `RUNS_CANCELLATION=true` in both Runs and Auth. Runs pins the setting at creation. Pre-upgrade runs keep
+   the original protocol. Turning the setting off stops new opt-ins. Keep the compatible executors and routes
+   available while existing opted-in runs finish, and preserve support for reading their history.
 
 ### Adaptive CSV forecasts
 

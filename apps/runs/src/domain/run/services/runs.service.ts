@@ -6,7 +6,7 @@ import { UploadsClient } from '../../../modules/run-clients/services/uploads.cli
 import { WorkflowsClient } from '../../../modules/run-clients/services/workflows.client';
 import type { ForecastSet, RuntimeEnvironment } from '../../selection/contracts/selection.types';
 import { SelectionService } from '../../selection/services/selection.service';
-import type { AttemptJobSource, ClaimAwsAttemptInput } from '../contracts/attempt-dispatch.types';
+import type { AwsAttemptClaim, ClaimAwsAttemptInput } from '../contracts/attempt-dispatch.types';
 import type { CreateRunInput, CreateRunSnapshot } from '../contracts/inputs/create-run.input';
 import type { RecordAttemptObservationInput } from '../contracts/inputs/run-measurement.input';
 import { operation as operationSchema } from '../contracts/operation.types';
@@ -73,8 +73,18 @@ export class RunsService {
     @Inject(RUNS_SETTINGS) private readonly settings: RunsEnvironment,
   ) {}
 
-  claimAwsAttempt(input: ClaimAwsAttemptInput): Promise<AttemptJobSource | null> {
+  claimAwsAttempt(input: ClaimAwsAttemptInput): Promise<AwsAttemptClaim> {
     return this.repository.claimAwsAttempt(input);
+  }
+
+  async cancel(params: RunParams): Promise<RunSnapshot> {
+    const snapshot = await this.repository.requestCancellation(params);
+    if (!snapshot) throw new RunUnavailableError();
+    return snapshot;
+  }
+
+  cancellationRequested(id: string, environment: RuntimeEnvironment | 'LOCAL'): Promise<boolean | null> {
+    return this.repository.cancellationRequested(id, environment);
   }
 
   recordExecutorObservation(
@@ -117,6 +127,7 @@ export class RunsService {
       input,
       { workflow: workflow.snapshot, input: upload, steps: executionOrder(workflow, upload.media_kind) },
       this.settings.AWS_STATE_MACHINE_ARN,
+      this.settings.RUNS_CANCELLATION === 'true',
     );
     matchRequest(result.run, input);
     return result;

@@ -29,5 +29,6 @@ type ExecutorRejectionCode =
   'EXECUTOR_JOB_REJECTED' | 'EXECUTOR_JOB_TOO_LARGE' | 'EXECUTOR_CONFIGURATION_ERROR' | 'EXECUTOR_ENVIRONMENT_FAILED';
 
 export type CompletedAttempt =
+  | { outcome: 'CANCELLED' }
   | { outcome: 'SUCCEEDED'; output: UploadSnapshot }
   | { outcome: 'FAILED'; code: z.infer<typeof attemptErrorCode> | ExecutorRejectionCode; message: string };

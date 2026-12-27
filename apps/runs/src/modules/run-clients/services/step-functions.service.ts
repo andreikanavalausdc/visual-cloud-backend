@@ -15,6 +15,7 @@ interface AwsExecutionParams {
   stateMachineArn: string;
   environment: (typeof runtimeEnvironment.options)[number];
   deadline: number;
+  observeOnly?: boolean;
 }
 
 type AwsExecutionResult = { status: 'PENDING' } | { status: 'SUCCEEDED'; output: string } | { status: 'FAILED' };
@@ -57,6 +58,7 @@ export class StepFunctionsService implements OnModuleDestroy {
         throw error;
       }
     }
+    if (params.observeOnly) return { status: 'PENDING' };
     if (Date.now() >= params.deadline) {
       return { status: 'FAILED' };
     }

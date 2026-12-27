@@ -1,5 +1,6 @@
 import type { AcceptedRunRTO, RunOutputRTO, RunSnapshotRTO } from '../contracts/rto/run.rto';
 import type { AcceptedRun, RunSnapshot } from '../contracts/run-snapshot.schema';
+import { isActiveRunStatus } from '../contracts/run-status.types';
 import { mapRunMeasurementsToRTO } from './map-run-measurements-to-rto.helper';
 import { mapUploadSnapshotToUploadRTO } from './map-upload-snapshot-to-upload-rto.helper';
 
@@ -20,7 +21,7 @@ export function mapRunSnapshotToRTO({ observedAt, run, nodes, measurements }: Ru
   const intermediateFiles: RunOutputRTO[] = [];
   for (const [index, node] of nodes.entries()) {
     if (node.output && node.attemptId) {
-      const files = index === nodes.length - 1 ? results : intermediateFiles;
+      const files = run.status === 'SUCCEEDED' && index === nodes.length - 1 ? results : intermediateFiles;
       files.push({ upload: mapUploadSnapshotToUploadRTO(node.output, now), source_attempt_id: node.attemptId });
     }
   }
@@ -40,7 +41,7 @@ export function mapRunSnapshotToRTO({ observedAt, run, nodes, measurements }: Ru
       finished_at: run.finishedAt,
       error_code: run.errorCode,
       safe_error_message: run.safeErrorMessage,
-      cancel_requested_at: null,
+      cancel_requested_at: run.cancelRequestedAt,
     },
     workflow: run.workflow,
     input: mapUploadSnapshotToUploadRTO(run.input, now),
@@ -55,6 +56,9 @@ export function mapRunSnapshotToRTO({ observedAt, run, nodes, measurements }: Ru
     results,
     intermediate_files: intermediateFiles,
     measurements: measurements && mapRunMeasurementsToRTO(measurements),
-    capabilities: { can_cancel: false, can_run_again: true },
+    capabilities: {
+      can_cancel: run.cancellationEnabled && run.cancelRequestedAt === null && isActiveRunStatus(run.status),
+      can_run_again: true,
+    },
   };
 }

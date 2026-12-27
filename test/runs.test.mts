@@ -45,9 +45,11 @@ import researchClient from '../tools/runs/research/research-client.js';
 import researchReport from '../tools/runs/research/research-report.js';
 import researchStore from '../tools/runs/research/research-store.js';
 import researchProtocol from '../tools/runs/research/study-protocol.js';
+import { verifyAwsCancellation } from './cancel-aws.cases.mjs';
 import { verifyImageStudy } from './image-research.cases.mjs';
 import { verifyImageRun } from './image-run.cases.mjs';
 import { resizeCases } from './resize-cases.mjs';
+import { verifyRunCancellation } from './run-cancellation.cases.mjs';
 import { stepFunctionsStub } from './step-functions-stub.mjs';
 
 const { uploadSnapshot } = sourceSnapshots;
@@ -233,7 +235,7 @@ async function listen(server: LoopbackServer): Promise<string> {
 
 await test(
   'Local Runs and Selection over HTTP, PostgreSQL, Uploads and the shared executor',
-  { timeout: 180_000 },
+  { timeout: 210_000 },
   async (t) => {
     const base = databaseConfig.databaseEnvironment.parse(process.env);
     const admin = await new DataSource({ type: 'postgres', ...databaseConfig.databaseOptions(base) }).initialize();
@@ -410,7 +412,7 @@ await test(
     servers.push(forward);
     const LOCAL_EXECUTOR_ORIGIN = await listen(forward);
 
-    const runs = await provision(runsDatabase.runsDataSource, 8);
+    const runs = await provision(runsDatabase.runsDataSource, 9);
     const decisions = new selectionRepository.SelectionRepository();
     const initialProfile = await runs.source.transaction((manager) => decisions.findActiveProfile(manager));
     assert.ok(initialProfile);
@@ -526,6 +528,19 @@ await test(
       return (await json(response, 201, z.object({ id: z.uuid() }))).id;
     }
     const inputId = await upload('item,price\nA,5\nB,15\nC,25\n');
+    await t.test('BE-14.10 cancel delivery and recover run snapshots', async (cancelTests) => {
+      const instance = await provision(runsDatabase.runsDataSource, 9);
+      const local = await verifyRunCancellation(cancelTests, {
+        settings: { ...settings, ...instance.config },
+        source: instance.source,
+        cookie,
+        otherCookie,
+        versionId: version.version.id,
+        inputId,
+        invalidId: await upload('wrong\nA\n'),
+      });
+      await verifyAwsCancellation(cancelTests, { source: instance.source, ownerId, ...local });
+    });
     const safeError = z.object({ error: z.object({ code: z.string() }) });
     assert.equal(
       (await json(await preview(version.version.id, inputId, otherCookie), 404, safeError)).error.code,
@@ -555,6 +570,16 @@ await test(
     const [created, replay] = responses;
     assert.ok(created && replay);
     const first = await json(created, 201, acceptedRun);
+    const disabled = await read('runs/' + first.run_id);
+    assert.equal(
+      z.object({ capabilities: z.object({ can_cancel: z.boolean() }) }).parse(await disabled.json()).capabilities
+        .can_cancel,
+      false,
+    );
+    assert.equal(
+      (await fetch(http.origin + '/api/v1/runs/' + first.run_id + '/cancel', { method: 'POST', headers })).status,
+      404,
+    );
     assert.equal((await json(replay, 200, acceptedRun)).run_id, first.run_id);
     const initialEvents = readRunEvents(await connect(eventsPath(first.run_id)));
     const initialEvent = await initialEvents.next();
@@ -2475,13 +2500,13 @@ await test(
       const migrations = beforeRepair.options.migrations;
       assert.ok(Array.isArray(migrations));
       beforeRepair.setOptions({
-        migrations: migrations
-          .slice(0, -1)
-          .filter((migration) => migration !== measurementRepair.PublishBackfilledRunMeasurements1796515200009),
+        migrations: migrations.filter(
+          (migration) => migration !== measurementRepair.PublishBackfilledRunMeasurements1796515200009,
+        ),
       });
       await beforeRepair.initialize();
       sources.push(beforeRepair);
-      assert.equal((await beforeRepair.runMigrations()).length, 4);
+      assert.equal((await beforeRepair.runMigrations()).length, 6);
       const beforeRepairRepository = new runsRepository.RunsRepository(
         beforeRepair,
         new runMeasurementsRepository.RunMeasurementsRepository(),
@@ -2492,11 +2517,15 @@ await test(
       await beforeRepair.query('INSERT INTO app.run_snapshot_events (run_id, revision, snapshot) VALUES ($1, $2, $3)', [
         runId,
         backfilled.run.revision,
-        { observedAt: backfilled.observedAt, run: backfilled.run, nodes: backfilled.nodes },
+        {
+          observedAt: backfilled.observedAt,
+          run: { ...backfilled.run, cancellationEnabled: undefined, cancelRequestedAt: undefined },
+          nodes: backfilled.nodes,
+        },
       ]);
       const upgraded = await runsDatabase.runsDataSource(config).initialize();
       sources.push(upgraded);
-      assert.equal((await upgraded.runMigrations()).length, 2);
+      assert.equal((await upgraded.runMigrations()).length, 1);
       assert.equal((await upgraded.runMigrations()).length, 0);
       const upgradedRepository = new runsRepository.RunsRepository(
         upgraded,

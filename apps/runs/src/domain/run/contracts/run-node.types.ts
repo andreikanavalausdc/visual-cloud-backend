@@ -24,7 +24,7 @@ export const runNode = z.object({
     .object({
       id: z.uuid(),
       selectionDecisionId: z.uuid().nullable(),
-      status: z.enum(['QUEUED', 'RUNNING', 'SUCCEEDED', 'FAILED']),
+      status: z.enum(['QUEUED', 'RUNNING', 'SUCCEEDED', 'FAILED', 'CANCELLED']),
       queuedAt: z.iso.datetime({ offset: true }),
       startedAt: z.iso.datetime({ offset: true }).nullable(),
       finishedAt: z.iso.datetime({ offset: true }).nullable(),
