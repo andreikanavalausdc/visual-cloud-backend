@@ -9,6 +9,7 @@ import { sessionCookieName } from '../../../../../../libs/shared/src/contracts/s
 import {
   confirmEmailSchema,
   credentialsSchema,
+  passwordResetSchema,
   profileUpdateSchema,
   registrationSchema,
   resendVerificationSchema,
@@ -22,6 +23,8 @@ import {
   ApiAuthEmailVerification,
   ApiAuthLogin,
   ApiAuthLogout,
+  ApiAuthPasswordReset,
+  ApiAuthPasswordResetAvailability,
   ApiAuthProfile,
   ApiAuthRegister,
   ApiAuthRegistration,
@@ -38,6 +41,8 @@ export class AuthController {
   private readonly registrationLimit = new RegistrationRateLimit();
   private readonly resendLimit = new RegistrationRateLimit();
   private readonly confirmLimit = new RegistrationRateLimit();
+  private readonly resetRequestLimit = new RegistrationRateLimit();
+  private readonly resetConfirmLimit = new RegistrationRateLimit();
   private readonly cookieName: string;
   private readonly cookieOptions: CookieOptions;
 
@@ -114,6 +119,49 @@ export class AuthController {
     }
   }
 
+  @Get('password-reset')
+  @Header('Cache-Control', 'no-store')
+  @ApiAuthPasswordResetAvailability()
+  passwordResetAvailability(): { enabled: boolean } {
+    return { enabled: this.settings.AUTH_PASSWORD_RESET_EMAILS !== 'false' };
+  }
+
+  @Post('password-reset/request')
+  @HttpCode(204)
+  @Header('Cache-Control', 'no-store')
+  @ApiAuthPasswordReset('request')
+  async requestPasswordReset(
+    @Body() payload: unknown,
+    @Req() request: Request,
+    @Res({ passthrough: true }) response: Response,
+  ): Promise<void> {
+    this.requireBrowserOrigin(request);
+    const input = resendVerificationSchema.safeParse(payload);
+    if (!input.success) throw new RequestError('INVALID_REQUEST');
+    this.checkLimit(this.resetRequestLimit, request, response, 'PASSWORD_RESET_RATE_LIMITED');
+    if (this.passwordResetAvailability().enabled) {
+      await this.auth.requestPasswordReset(input.data.email).catch(toAuthHttpError);
+    }
+  }
+
+  @Post('password-reset/confirm')
+  @HttpCode(204)
+  @Header('Cache-Control', 'no-store')
+  @ApiAuthPasswordReset('confirm')
+  async resetPassword(
+    @Body() payload: unknown,
+    @Req() request: Request,
+    @Res({ passthrough: true }) response: Response,
+  ): Promise<void> {
+    this.requireBrowserOrigin(request);
+    const input = passwordResetSchema.safeParse(payload);
+    if (!input.success) throw new RequestError('INVALID_REQUEST');
+    this.checkLimit(this.resetConfirmLimit, request, response, 'PASSWORD_RESET_RATE_LIMITED');
+    if (!(await this.auth.resetPassword(input.data.token, input.data.new_password).catch(toAuthHttpError))) {
+      throw new RequestError('PASSWORD_RESET_INVALID');
+    }
+  }
+
   @Post('login')
   @HttpCode(200)
   @Header('Cache-Control', 'no-store')
@@ -177,7 +225,7 @@ export class AuthController {
     limit: RegistrationRateLimit,
     request: Request,
     response: Response,
-    code: 'REGISTRATION_RATE_LIMITED' | 'EMAIL_VERIFICATION_RATE_LIMITED',
+    code: 'REGISTRATION_RATE_LIMITED' | 'EMAIL_VERIFICATION_RATE_LIMITED' | 'PASSWORD_RESET_RATE_LIMITED',
   ): void {
     const retryAfter = limit.reserve(request.ip ?? 'unknown');
     if (retryAfter !== 0) {

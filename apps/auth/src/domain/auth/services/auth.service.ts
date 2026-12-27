@@ -42,6 +42,24 @@ export class AuthService {
     return this.users.confirmEmail(hashToken(token));
   }
 
+  async requestPasswordReset(email: string): Promise<void> {
+    const token = randomBytes(32).toString('base64url');
+    if (await this.users.issuePasswordReset(email, hashToken('password-reset:' + token))) {
+      this.mailer.deliverPasswordReset(email, token);
+    }
+  }
+
+  async resetPassword(token: string, newPassword: string): Promise<boolean> {
+    const reset = await this.users.resetPassword(hashToken('password-reset:' + token), newPassword);
+    if (!reset) return false;
+    // Users already invalidated every old session in the password transaction.
+    // Deleting rows is best effort, and must preserve any concurrent new login.
+    await this.sessions.revokeOlder(reset.user_id, reset.credential_version).catch(() => {
+      console.error('Auth: stale session cleanup failed');
+    });
+    return true;
+  }
+
   async login(
     input: VerifyCredentialsInput,
     previous: string | undefined,
@@ -57,6 +75,7 @@ export class AuthService {
     await this.sessions.create(
       hashToken(token),
       user.id,
+      result.credential_version,
       new Date(Date.now() + sessionLifetimeMs),
       previous === undefined ? undefined : hashToken(previous),
     );
@@ -64,31 +83,31 @@ export class AuthService {
   }
 
   session(token: string | undefined): Promise<UserProfile> {
-    return this.withSession(token, (id) => this.users.findActiveProfile(id));
+    return this.withSession(token, (id, version) => this.users.findActiveProfile(id, version));
   }
 
   updateProfile(token: string | undefined, changes: ProfileUpdate): Promise<UserProfile> {
-    return this.withSession(token, (id) => this.users.updateProfile(id, changes));
+    return this.withSession(token, (id, version) => this.users.updateProfile(id, changes, version));
   }
 
   private async withSession(
     token: string | undefined,
-    action: (id: string) => Promise<UserProfile | null>,
+    action: (id: string, version: number) => Promise<UserProfile | null>,
   ): Promise<UserProfile> {
     if (token === undefined) {
       throw new AuthError('AUTH_REQUIRED');
     }
     const digest = hashToken(token);
-    const id = await this.sessions.findUser(digest);
-    if (id === null) {
+    const session = await this.sessions.findSession(digest);
+    if (session === null) {
       throw new AuthError('AUTH_REQUIRED');
     }
-    const user = await action(id);
+    const user = await action(session.userId, session.credentialVersion);
     if (user === null) {
       await this.sessions.revoke(digest);
       throw new AuthError('AUTH_REQUIRED');
     }
-    if (user.id !== id) throw new AuthError('SERVICE_UNAVAILABLE');
+    if (user.id !== session.userId) throw new AuthError('SERVICE_UNAVAILABLE');
     return user;
   }
 

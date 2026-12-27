@@ -10,6 +10,25 @@ export interface EmailTransport {
 
 const deliveryTimeoutMs = 8_000;
 
+const messages = {
+  verification: {
+    path: '/verify-email',
+    subject: 'Confirm your Visual Cloud email address',
+    introduction: 'Confirm your email address for Visual Cloud using the link below.',
+    lifetime: '24 hours',
+    notice: 'If you did not request this email, do not confirm the address. You can ignore this message.',
+    failure: 'Auth: verification email delivery failed',
+  },
+  passwordReset: {
+    path: '/reset-password',
+    subject: 'Reset your Visual Cloud password',
+    introduction: 'Use the link below to choose a new password for your Visual Cloud account.',
+    lifetime: '30 minutes',
+    notice: 'If you did not request a password reset, ignore this email. Your password will stay the same.',
+    failure: 'Auth: password reset email delivery failed',
+  },
+};
+
 export class VerificationMailer implements OnApplicationShutdown {
   private readonly pending = new Set<Promise<void>>();
   private readonly transport: EmailTransport;
@@ -30,27 +49,36 @@ export class VerificationMailer implements OnApplicationShutdown {
   }
 
   deliver(email: string, token: string): void {
-    const task = this.send(email, token).finally(() => this.pending.delete(task));
+    this.enqueue('verification', email, token);
+  }
+
+  deliverPasswordReset(email: string, token: string): void {
+    this.enqueue('passwordReset', email, token);
+  }
+
+  private enqueue(kind: keyof typeof messages, email: string, token: string): void {
+    const task = this.send(kind, email, token).finally(() => this.pending.delete(task));
     this.pending.add(task);
   }
 
-  private async send(email: string, token: string): Promise<void> {
+  private async send(kind: keyof typeof messages, email: string, token: string): Promise<void> {
+    const message = messages[kind];
     let timer: NodeJS.Timeout | undefined;
     try {
-      const url = new URL('/verify-email', this.settings.APP_ORIGIN);
+      const url = new URL(message.path, this.settings.APP_ORIGIN);
       url.hash = 'token=' + token;
       const text = [
-        'Confirm your email address for Visual Cloud using the link below.',
+        message.introduction,
         url.href,
-        'This link can be used once and expires in 24 hours.',
-        'If you did not request this email, do not confirm the address. You can ignore this message.',
+        `This link can be used once and expires in ${message.lifetime}.`,
+        message.notice,
       ].join('\n\n');
       const command = new SendEmailCommand({
         FromEmailAddress: this.settings.AUTH_SES_FROM,
         Destination: { ToAddresses: [email] },
         Content: {
           Simple: {
-            Subject: { Data: 'Confirm your Visual Cloud email address', Charset: 'UTF-8' },
+            Subject: { Data: message.subject, Charset: 'UTF-8' },
             Body: { Text: { Data: text, Charset: 'UTF-8' } },
           },
         },
@@ -62,7 +90,7 @@ export class VerificationMailer implements OnApplicationShutdown {
       });
       await Promise.race([this.transport.send(command), deadline]);
     } catch {
-      console.error('Auth: verification email delivery failed');
+      console.error(message.failure);
     } finally {
       clearTimeout(timer);
     }

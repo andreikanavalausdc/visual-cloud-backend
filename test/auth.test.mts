@@ -21,6 +21,7 @@ import account from '../apps/users/src/domain/user/entities/user.schema.js';
 import accountPassword from '../apps/users/src/modules/password-hashing/password.js';
 import databaseConfig from '../libs/shared/src/configs/database.config.js';
 import { takeVerification, verifyEmail } from './email-verification.cases.mjs';
+import { verifyPasswordReset } from './password-reset.cases.mjs';
 import { verifyProfile } from './profile.cases.mjs';
 import { registerWorkflowCases } from './workflows.cases.mjs';
 
@@ -160,16 +161,36 @@ await test('BE-03 Users and Auth over HTTP with isolated PostgreSQL databases', 
       { direct: false, issue: true, other_issue: false, confirm: true, other_confirm: false },
     ]);
   });
+  await t.test('BE-14.9 permits reset functions only through the Users role without table access', async () => {
+    const sql = await readFile('docker/postgres/users-password-reset.sql', 'utf8');
+    await usersAdmin.query(sql);
+    await usersAdmin.query(
+      'GRANT EXECUTE ON FUNCTION app.issue_password_reset(text,text),app.reset_password(text,text) TO ' +
+        usersRole.username,
+    );
+    await usersAdmin.query(sql);
+    const privileges: unknown = await usersAdmin.query(
+      `SELECT has_table_privilege($1, 'app.password_resets', 'SELECT,INSERT,UPDATE,DELETE') AS direct,
+              has_function_privilege($1, 'app.issue_password_reset(text,text)', 'EXECUTE') AS issue,
+              has_function_privilege($2, 'app.issue_password_reset(text,text)', 'EXECUTE') AS other_issue,
+              has_function_privilege($1, 'app.reset_password(text,text)', 'EXECUTE') AS confirm,
+              has_function_privilege($2, 'app.reset_password(text,text)', 'EXECUTE') AS other_confirm`,
+      [usersRole.username, authRole.username],
+    );
+    assert.deepEqual(privileges, [
+      { direct: false, issue: true, other_issue: false, confirm: true, other_confirm: false },
+    ]);
+  });
   await t.test('BE-14.5 upgrades existing accounts without direct writes or public profile grants', async () => {
     const sql = await readFile('docker/postgres/users-profile.sql', 'utf8');
     await usersAdmin.query(sql);
-    await usersAdmin.query('GRANT EXECUTE ON FUNCTION app.update_profile(uuid,jsonb) TO ' + usersRole.username);
+    await usersAdmin.query('GRANT EXECUTE ON FUNCTION app.update_profile(uuid,jsonb,integer) TO ' + usersRole.username);
     await usersAdmin.query(sql);
     const privileges: unknown = await usersAdmin.query(
       `SELECT has_any_column_privilege($1, 'app.users', 'UPDATE') AS can_update,
               has_table_privilege($1, 'app.users', 'INSERT') AS can_insert,
-              has_function_privilege($1, 'app.update_profile(uuid,jsonb)', 'EXECUTE') AS can_edit,
-              has_function_privilege($2, 'app.update_profile(uuid,jsonb)', 'EXECUTE') AS other_role`,
+              has_function_privilege($1, 'app.update_profile(uuid,jsonb,integer)', 'EXECUTE') AS can_edit,
+              has_function_privilege($2, 'app.update_profile(uuid,jsonb,integer)', 'EXECUTE') AS other_role`,
       [usersRole.username, authRole.username],
     );
     assert.deepEqual(privileges, [{ can_update: false, can_insert: false, can_edit: true, other_role: false }]);
@@ -177,11 +198,12 @@ await test('BE-03 Users and Auth over HTTP with isolated PostgreSQL databases', 
       ...publicProfile,
       isActive: true,
       emailVerifiedAt: null,
+      credentialVersion: 0,
       displayName: null,
       avatarColor: null,
     });
     assert.deepEqual(
-      await usersAdmin.query('SELECT * FROM app.update_profile($1,$2)', [
+      await usersAdmin.query('SELECT * FROM app.update_profile($1,$2,0)', [
         publicProfile.id,
         { display_name: 'Pending' },
       ]),
@@ -191,23 +213,45 @@ await test('BE-03 Users and Auth over HTTP with isolated PostgreSQL databases', 
 
   const authData = await authDatabase.authDataSource(authDatabaseSettings).initialize();
   connections.push(authData);
-  const [initial] = authData.migrations;
-  assert.ok(initial);
+  const [initial, verification] = authData.migrations;
+  assert.ok(initial && verification);
   const legacy = new DataSource({ ...authData.options, migrations: [initial.constructor] });
   await legacy.initialize();
   try {
     assert.equal((await legacy.runMigrations()).length, 1);
-    await legacy.getRepository(authSession.sessionSchema).insert({
-      tokenHash: randomBytes(32).toString('hex'),
-      userId: publicProfile.id,
-      expiresAt: new Date(Date.now() + 60_000),
-    });
+    await legacy.query('INSERT INTO public.auth_sessions(token_hash,user_id,expires_at) VALUES ($1,$2,$3)', [
+      randomBytes(32).toString('hex'),
+      publicProfile.id,
+      new Date(Date.now() + 60_000),
+    ]);
   } finally {
     await legacy.destroy();
   }
-  assert.equal((await authData.runMigrations()).length, 1);
-  assert.equal((await authData.runMigrations()).length, 0);
   const sessions = authData.getRepository(authSession.sessionSchema);
+  await t.test(
+    'BE-14.9 upgrades verified-era sessions at version zero after BE-14.8 clears legacy cookies',
+    async () => {
+      const previous = await new DataSource({
+        ...authData.options,
+        migrations: [initial.constructor, verification.constructor],
+      }).initialize();
+      const hash = randomBytes(32).toString('hex');
+      try {
+        assert.equal((await previous.runMigrations()).length, 1);
+        assert.deepEqual(await previous.query('SELECT 1 FROM public.auth_sessions'), []);
+        await previous.query(
+          "INSERT INTO public.auth_sessions(token_hash,user_id,expires_at) VALUES ($1,$2,now()+interval '1 hour')",
+          [hash, publicProfile.id],
+        );
+      } finally {
+        await previous.destroy();
+      }
+      assert.equal((await authData.runMigrations()).length, 1);
+      assert.equal((await authData.runMigrations()).length, 0);
+      assert.equal((await sessions.findOneByOrFail({ tokenHash: hash })).credentialVersion, 0);
+      await sessions.delete({ tokenHash: hash });
+    },
+  );
   assert.equal(await sessions.count(), 0);
   const internalToken = randomBytes(32).toString('base64url');
   const usersApp = await usersAppModule.createUsersApp({
@@ -280,12 +324,22 @@ await test('BE-03 Users and Auth over HTTP with isolated PostgreSQL databases', 
       '/api/v1/auth/email-verification/resend',
       '/api/v1/auth/login',
       '/api/v1/auth/logout',
+      '/api/v1/auth/password-reset',
+      '/api/v1/auth/password-reset/confirm',
+      '/api/v1/auth/password-reset/request',
       '/api/v1/auth/profile',
       '/api/v1/auth/register',
       '/api/v1/auth/registration',
       '/api/v1/auth/session',
     ]);
     assert.ok(auth.paths['/api/v1/auth/registration']?.get?.responses['200']);
+    assert.ok(auth.paths['/api/v1/auth/password-reset']?.get?.responses['200']);
+    for (const action of ['confirm', 'request']) {
+      const responses = auth.paths['/api/v1/auth/password-reset/' + action]?.post?.responses;
+      for (const status of [204, 400, 403, 413, 429, 503]) assert.ok(responses?.[status]);
+      assert.equal(Boolean(responses?.['410']), action === 'confirm');
+      assert.ok(z.object({ headers: z.object({ 'Retry-After': z.object({}) }) }).safeParse(responses?.['429']).success);
+    }
     for (const action of ['confirm', 'resend']) {
       const responses = auth.paths['/api/v1/auth/email-verification/' + action]?.post?.responses;
       for (const status of [204, 400, 403, 413, 429, 503]) assert.ok(responses?.[status]);
@@ -317,6 +371,8 @@ await test('BE-03 Users and Auth over HTTP with isolated PostgreSQL databases', 
     assert.deepEqual(Object.keys(users.paths).sort(), [
       '/internal/v1/users/email-verification/confirm',
       '/internal/v1/users/email-verification/issue',
+      '/internal/v1/users/password-reset/confirm',
+      '/internal/v1/users/password-reset/issue',
       '/internal/v1/users/register',
       '/internal/v1/users/verify-credentials',
       '/internal/v1/users/{id}',
@@ -681,4 +737,15 @@ await test('BE-03 Users and Auth over HTTP with isolated PostgreSQL databases', 
       assert.ok((await profiles.findOneByOrFail({ id })).emailVerifiedAt);
     },
   );
+
+  await t.test('BE-14.9 password recovery with isolated Auth instances', async (resetTests) => {
+    const owner = await profiles.findOneByOrFail({ id: publicProfile.id });
+    await verifyPasswordReset(resetTests, {
+      settings: authSettings,
+      authData,
+      usersAdmin,
+      credentials: { email: signup.email, password: signup.password },
+      other: { email: owner.email, password },
+    });
+  });
 });

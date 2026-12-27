@@ -5,10 +5,12 @@ import type { UserProfile, VerifyCredentialsInput } from '../../../../../../libs
 import type {
   CredentialReply,
   InternalRegistration,
+  PasswordResetResult,
   ProfileUpdate,
 } from '../../../../../../libs/shared/src/contracts/users.contract';
 import {
   credentialReplySchema,
+  passwordResetReplySchema,
   userReplySchema,
   verificationResultSchema,
 } from '../../../../../../libs/shared/src/contracts/users.contract';
@@ -46,18 +48,41 @@ export class UsersClient {
     ).success;
   }
 
-  async findActiveProfile(id: string): Promise<UserProfile | null> {
-    return (await this.request('/internal/v1/users/' + encodeURIComponent(id), userReplySchema)).user;
+  async issuePasswordReset(email: string, digest: string): Promise<boolean> {
+    return (
+      await this.request('/internal/v1/users/password-reset/issue', verificationResultSchema, {
+        email,
+        token_hash: digest,
+      })
+    ).success;
   }
 
-  async updateProfile(id: string, changes: ProfileUpdate): Promise<UserProfile | null> {
-    return (await this.request('/internal/v1/users/' + encodeURIComponent(id) + '/profile', userReplySchema, changes))
+  async resetPassword(digest: string, newPassword: string): Promise<PasswordResetResult | null> {
+    return (
+      await this.request('/internal/v1/users/password-reset/confirm', passwordResetReplySchema, {
+        token_hash: digest,
+        new_password: newPassword,
+      })
+    ).reset;
+  }
+
+  async findActiveProfile(id: string, version: number): Promise<UserProfile | null> {
+    return (await this.request('/internal/v1/users/' + encodeURIComponent(id), userReplySchema, undefined, version))
       .user;
   }
 
-  private async request<T>(path: string, schema: z.ZodType<T>, payload?: object): Promise<T> {
+  async updateProfile(id: string, changes: ProfileUpdate, version: number): Promise<UserProfile | null> {
+    return (
+      await this.request('/internal/v1/users/' + encodeURIComponent(id) + '/profile', userReplySchema, changes, version)
+    ).user;
+  }
+
+  private async request<T>(path: string, schema: z.ZodType<T>, payload?: object, version?: number): Promise<T> {
     try {
-      const headers = { Authorization: 'Bearer ' + this.settings.USERS_INTERNAL_TOKEN };
+      const headers = {
+        Authorization: 'Bearer ' + this.settings.USERS_INTERNAL_TOKEN,
+        ...(version !== undefined && { 'X-Credential-Version': String(version) }),
+      };
       const response = await fetch(new URL(path, this.settings.USERS_ORIGIN), {
         signal: AbortSignal.timeout(3000),
         redirect: 'error',

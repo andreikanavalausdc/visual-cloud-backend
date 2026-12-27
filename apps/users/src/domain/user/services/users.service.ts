@@ -4,6 +4,7 @@ import type { UserProfile, VerifyCredentialsInput } from '../../../../../../libs
 import type {
   CredentialReply,
   InternalRegistration,
+  PasswordResetResult,
   ProfileUpdate,
 } from '../../../../../../libs/shared/src/contracts/users.contract';
 import { hashPassword, verifyPassword } from '../../../modules/password-hashing/password';
@@ -33,7 +34,10 @@ export class UsersService {
     const valid = await verifyPassword(input.password, user?.passwordHash);
     if (!user || !valid) return { user: null };
     if (!user.emailVerifiedAt) return { user: null, email_verified: false };
-    return { user: publicProfile(user), email_verified: true };
+    // A reset may commit while the password is being checked.
+    const current = await this.users.findActive(user.id, user.credentialVersion);
+    if (!current) return { user: null };
+    return { user: publicProfile(current), email_verified: true, credential_version: current.credentialVersion };
   }
 
   issueEmailVerification(email: string, digest: string): Promise<boolean> {
@@ -44,12 +48,20 @@ export class UsersService {
     return this.users.confirmEmail(digest);
   }
 
-  updateProfile(id: string, changes: ProfileUpdate): Promise<UserProfile | null> {
-    return this.users.updateProfile(id, changes);
+  issuePasswordReset(email: string, digest: string): Promise<boolean> {
+    return this.users.issuePasswordReset(email, digest);
   }
 
-  async findActiveProfile(id: string): Promise<UserProfile | null> {
-    const user = await this.users.findActive(id);
+  async resetPassword(digest: string, newPassword: string): Promise<PasswordResetResult | null> {
+    return this.users.resetPassword(digest, await hashPassword(newPassword));
+  }
+
+  updateProfile(id: string, changes: ProfileUpdate, credentialVersion: number): Promise<UserProfile | null> {
+    return this.users.updateProfile(id, changes, credentialVersion);
+  }
+
+  async findActiveProfile(id: string, credentialVersion: number): Promise<UserProfile | null> {
+    const user = await this.users.findActive(id, credentialVersion);
     return user && publicProfile(user);
   }
 }

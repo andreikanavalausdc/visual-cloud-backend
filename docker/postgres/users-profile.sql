@@ -10,14 +10,18 @@ ALTER TABLE app.users
   ADD COLUMN IF NOT EXISTS avatar_color text
     CONSTRAINT users_avatar_color_check CHECK (avatar_color IN ('violet', 'mint', 'blue', 'amber', 'rose', 'gray'));
 
+-- Remove the previous entry point so every write must check the session version.
+DROP FUNCTION IF EXISTS app.update_profile(uuid, jsonb);
+
 -- A missing key preserves the stored value. A JSON null explicitly removes it.
-CREATE OR REPLACE FUNCTION app.update_profile(p_id uuid, changes jsonb)
+CREATE OR REPLACE FUNCTION app.update_profile(p_id uuid, changes jsonb, p_credential_version integer)
 RETURNS TABLE (id uuid, email text, username text, display_name text, avatar_color text)
 LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, app AS $$
   UPDATE app.users AS u
      SET display_name = CASE WHEN changes ? 'display_name' THEN changes ->> 'display_name' ELSE u.display_name END,
          avatar_color = CASE WHEN changes ? 'avatar_color' THEN changes ->> 'avatar_color' ELSE u.avatar_color END
    WHERE u.id = p_id AND u.is_active AND u.email_verified_at IS NOT NULL
+     AND u.credential_version = p_credential_version
      AND jsonb_typeof(changes) = 'object'
      AND changes <> '{}'::jsonb AND changes - 'display_name' - 'avatar_color' = '{}'::jsonb
      AND (NOT changes ? 'display_name' OR jsonb_typeof(changes -> 'display_name') IN ('string', 'null'))
@@ -25,4 +29,4 @@ LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, app AS $$
   RETURNING u.id, u.email, u.username, u.display_name, u.avatar_color;
 $$;
 
-REVOKE ALL ON FUNCTION app.update_profile(uuid, jsonb) FROM PUBLIC;
+REVOKE ALL ON FUNCTION app.update_profile(uuid, jsonb, integer) FROM PUBLIC;

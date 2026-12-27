@@ -16,6 +16,8 @@ export const publicErrors = {
   INVALID_CREDENTIALS: { status: 401, message: 'Email or password is incorrect' },
   ORIGIN_FORBIDDEN: { status: 403, message: 'Request origin is not allowed' },
   EMAIL_VERIFICATION_REQUIRED: { status: 403, message: 'Verify your email address before signing in' },
+  PASSWORD_RESET_INVALID: { status: 410, message: 'This password reset link is invalid or has expired' },
+  PASSWORD_RESET_RATE_LIMITED: { status: 429, message: 'Too many password reset attempts. Try again shortly' },
   EMAIL_VERIFICATION_INVALID: { status: 410, message: 'This verification link is invalid or has expired' },
   EMAIL_VERIFICATION_RATE_LIMITED: { status: 429, message: 'Too many verification attempts. Try again shortly' },
   RESOURCE_UNAVAILABLE: { status: 404, message: 'Resource is unavailable' },

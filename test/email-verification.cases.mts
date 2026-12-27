@@ -43,7 +43,7 @@ export async function verifyEmail(
   const users = usersOrigin + '/internal/v1/users/';
   const publicRoute = auth + 'email-verification/';
   const internalRoute = users + 'email-verification/';
-  const internal = { Authorization: 'Bearer ' + internalToken };
+  const internal = { Authorization: 'Bearer ' + internalToken, 'X-Credential-Version': '0' };
   const origin = { Origin: browserOrigin };
   const { email } = credentials;
   const post = (path: string, data: object, headers: Record<string, string> = origin) =>
@@ -150,7 +150,7 @@ export async function verifyEmail(
         [{ verified: true }],
       );
       for (const invalid of [{ avatar_color: 'yellow' }, { display_name: 'a\nb' }, { display_name: '😀'.repeat(21) }]) {
-        await assert.rejects(usersAdmin.query('SELECT * FROM app.update_profile($1,$2)', [userId, invalid]), {
+        await assert.rejects(usersAdmin.query('SELECT * FROM app.update_profile($1,$2,0)', [userId, invalid]), {
           code: '23514',
         });
       }

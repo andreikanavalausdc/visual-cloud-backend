@@ -33,6 +33,23 @@ export type InternalRegistration = z.infer<typeof internalRegistrationSchema>;
 export const issueVerificationSchema = verificationDigestSchema.extend({ email: accountEmail });
 export const verificationResultSchema = z.strictObject({ success: z.boolean() });
 
+export const credentialVersion = z.int().min(0).max(2147483647);
+export const credentialVersionHeader = z
+  .string()
+  .regex(/^(0|[1-9][0-9]{0,9})$/)
+  .transform(Number)
+  .pipe(credentialVersion);
+export const passwordResetSchema = confirmEmailSchema.extend({ new_password: registrationSchema.shape.password });
+export const internalPasswordResetSchema = verificationDigestSchema.extend({
+  new_password: registrationSchema.shape.password,
+});
+export const passwordResetResult = z.strictObject({
+  user_id: accountId,
+  credential_version: credentialVersion.positive(),
+});
+export type PasswordResetResult = z.infer<typeof passwordResetResult>;
+export const passwordResetReplySchema = z.strictObject({ reset: passwordResetResult.nullable() });
+
 const displayName = z
   .string()
   .trim()
@@ -63,7 +80,7 @@ export const userReplySchema = z.strictObject({ user: publicUserSchema.nullable(
 export type UserReply = z.infer<typeof userReplySchema>;
 
 export const credentialReplySchema = z.union([
-  z.strictObject({ user: publicUserSchema, email_verified: z.literal(true) }),
+  z.strictObject({ user: publicUserSchema, email_verified: z.literal(true), credential_version: credentialVersion }),
   z.strictObject({ user: z.null(), email_verified: z.literal(false).optional() }),
 ]);
 export type CredentialReply = z.infer<typeof credentialReplySchema>;

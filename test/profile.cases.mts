@@ -94,7 +94,11 @@ export async function verifyProfile(
       const internal = usersOrigin + '/internal/v1/users/' + user.id + '/profile';
       await reject(await post(internal, valid, {}), 401, 'AUTH_REQUIRED');
       await reject(
-        await post(internal, { ...valid, id: other.session.user.id }, { Authorization: 'Bearer ' + internalToken }),
+        await post(
+          internal,
+          { ...valid, id: other.session.user.id },
+          { Authorization: 'Bearer ' + internalToken, 'X-Credential-Version': '0' },
+        ),
         400,
         'INVALID_REQUEST',
       );

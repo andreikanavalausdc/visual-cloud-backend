@@ -16,6 +16,9 @@ Uploads retains the file when metadata publication returns an uncertain result. 
 | Route                                          | Expected behavior                                                                                                                                                |
 | ---------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `GET /api/v1/auth/registration`                | Returns `200` with `{enabled}` before sign-in.                                                                                                                   |
+| `GET /api/v1/auth/password-reset`              | Returns `200` with `{enabled}` for new password reset messages.                                                                                                  |
+| `POST /api/v1/auth/password-reset/request`     | Accepts `{email}`. Returns a neutral `204`.                                                                                                                      |
+| `POST /api/v1/auth/password-reset/confirm`     | Accepts `{token, new_password}`. Returns `204` on success or `410` for an unusable link.                                                                         |
 | `POST /api/v1/auth/register`                   | Accepts JSON `{email, username, password}`. Returns `204` and starts email verification.                                                                         |
 | `POST /api/v1/auth/email-verification/resend`  | Accepts `{email}`. Returns a neutral `204`.                                                                                                                      |
 | `POST /api/v1/auth/email-verification/confirm` | Accepts `{token}`. Returns `204` on success or `410` for an unusable link.                                                                                       |
@@ -108,6 +111,37 @@ Auth generates 32 random bytes. Users receives only the SHA-256 digest in `token
 and first digest in one transaction. The internal `POST /internal/v1/users/email-verification/issue` and
 `POST /internal/v1/users/email-verification/confirm` routes require the Users bearer token. Confirmation
 atomically consumes the digest and sets `email_verified_at`. Only a verified account can read or edit its profile.
+
+### Password recovery
+
+These public routes require no session. Use the same browser Origin as for sign-in. Registration availability
+does not affect recovery. Only active accounts with verified addresses can receive reset messages.
+
+1. Check `GET /api/v1/auth/password-reset` before showing the forgot-password action. When disabled, hide the
+   request form but allow existing links to open. See [delivery settings](../README.md#password-recovery).
+2. POST `{email}` to `/api/v1/auth/password-reset/request`. Show the same message for every `204`. The response
+   reveals neither account existence nor delivery status. It also covers unverified and inactive accounts,
+   an outstanding link issued less than 60 seconds ago, paused delivery and SES failure. A new link replaces
+   the old one. If necessary, offer the separate verification flow without disclosing whether an account exists.
+3. On `/reset-password`, read `token` from the fragment into memory and immediately clear the fragment with
+   `history.replaceState` before analytics. Never log the token, store it in browser storage, or send it in
+   a URL. Require two matching password fields. Use the registration policy of at least 15 Unicode code points
+   and at most 1024 UTF-16 code units. Preserve spaces.
+4. On explicit form submission, send only `{token, new_password}` to `POST /api/v1/auth/password-reset/confirm`.
+   The token is 43 URL-safe base64 characters without padding. A successful `204` revokes all prior sessions
+   for that account and does not sign the user in. Clear cached session state and offer login with the new password.
+   Never automatically retry a submission after a lost response.
+
+Links are single-use and expire after 30 minutes. On `410 PASSWORD_RESET_INVALID`, offer a new request.
+Expired, used, replaced and unknown links share this response. Invalid fields return `400 INVALID_REQUEST`.
+An invalid Origin returns `403 ORIGIN_FORBIDDEN`. Each POST has a separate limit of five valid attempts per IP
+and 20 total per Auth process per 60 seconds. Respect `Retry-After` on `429 PASSWORD_RESET_RATE_LIMITED`.
+
+The private Users endpoints `POST /internal/v1/users/password-reset/issue` and
+`POST /internal/v1/users/password-reset/confirm` take a purpose-specific token digest and require service
+authentication. Users hashes the new password and commits the password change, token consumption and credential
+version increment atomically. Auth obtains `credential_version` on successful credential verification and supplies
+it in `X-Credential-Version` for internal profile reads and writes. This header is never taken from the browser.
 
 ## Workflows API
 
