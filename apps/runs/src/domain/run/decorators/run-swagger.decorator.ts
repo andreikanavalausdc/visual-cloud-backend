@@ -13,6 +13,7 @@ import {
 
 import { ApiHttpError } from '../../../../../../libs/bootstrap/src/swagger';
 import { acceptedRunSchema, cancellationRequestedSchema, runSnapshotSchema } from '../contracts/openapi/run.openapi';
+import { runHistorySchema } from '../contracts/openapi/run-history.openapi';
 import { forecastSetOpenApiSchema, runNodeOpenApiSchema } from '../contracts/openapi/selection.openapi';
 import { runPriority } from '../contracts/run-status.types';
 
@@ -94,6 +95,22 @@ export function ApiCancelRun(): MethodDecorator {
       description: 'Terminal snapshot. A run that already succeeded or failed keeps its actual outcome.',
       schema: runSnapshotSchema,
     }),
+  );
+}
+
+export function ApiRunHistory(): MethodDecorator {
+  return applyDecorators(
+    ApiOperation({
+      summary: 'List runs across all versions of an owned workflow, including archived workflows',
+      description: 'Newest acceptance first, then descending run ID. Use next_cursor to continue.',
+    }),
+    ApiQuery({ name: 'workflow_id', type: String, format: 'uuid', required: true }),
+    ApiQuery({ name: 'cursor', type: String, format: 'uuid', required: false }),
+    ApiHttpError('AUTH_REQUIRED'),
+    ApiHttpError('RESOURCE_UNAVAILABLE'),
+    ApiHttpError('INVALID_REQUEST'),
+    ApiHttpError('SERVICE_UNAVAILABLE'),
+    ApiOkResponse({ description: 'One page of run summaries in execution order per run', schema: runHistorySchema }),
   );
 }
 

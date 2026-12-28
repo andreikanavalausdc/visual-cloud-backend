@@ -21,9 +21,12 @@ const snapshot = z.object({
   run: z.object({
     id: z.uuid(),
     status: z.string(),
+    accepted_at: z.iso.datetime(),
+    started_at: z.iso.datetime().nullable(),
     cancel_requested_at: z.iso.datetime().nullable(),
     finished_at: z.iso.datetime().nullable(),
   }),
+  workflow: z.object({ id: z.uuid(), version: z.object({ version: z.int() }) }),
   nodes: z.array(z.object({ node_id: z.uuid(), status: z.string() })),
   capabilities: z.object({ can_cancel: z.boolean() }),
   intermediate_files: z.array(z.object({ upload: z.object({ id: z.uuid() }) })),
@@ -136,6 +139,42 @@ export async function verifyRunCancellation(
   const headers = { Cookie: cookie, Origin: settings.APP_ORIGIN, 'Content-Type': 'application/json' };
   const route = (id: string) => origin + '/api/v1/runs/' + id;
   const read = async (id: string) => snapshot.parse(await (await fetch(route(id), { headers })).json());
+  async function checkHistory({ run, workflow, nodes }: z.infer<typeof snapshot>, attemptedSteps: number) {
+    const response = await fetch(origin + '/api/v1/runs?workflow_id=' + workflow.id, { headers });
+    assert.equal(response.status, 200);
+    const { items } = z.object({ items: z.looseObject({ run_id: z.uuid() }).array() }).parse(await response.json());
+    // Selection happens before dispatch, including for a run cancelled while queued.
+    const rows: unknown = await source.query(
+      `SELECT n.node_id, a.runtime_environment FROM app.task_attempts a
+       JOIN app.node_executions n ON n.id = a.execution_id WHERE n.run_id = $1`,
+      [run.id],
+    );
+    const attempts = z
+      .object({ node_id: z.uuid(), runtime_environment: z.enum(['WORKER', 'LAMBDA', 'FARGATE']) })
+      .array()
+      .length(attemptedSteps)
+      .parse(rows);
+    const environments = new Map(attempts.map((a) => [a.node_id, a.runtime_environment]));
+    assert.deepEqual(
+      items.find((item) => item.run_id === run.id),
+      {
+        run_id: run.id,
+        workflow_version_id: versionId,
+        workflow_version: workflow.version.version,
+        priority: 'BALANCED',
+        status: run.status,
+        accepted_at: run.accepted_at,
+        started_at: run.started_at,
+        finished_at: run.finished_at,
+        steps: nodes.map((node, index) => ({
+          ...node,
+          operation: ['validate', 'filter', 'transform', 'export'][index],
+          selected_environment: environments.get(node.node_id) ?? null,
+        })),
+        failure: null,
+      },
+    );
+  }
   const cancel = (id: string, overrides: Record<string, string> = {}, body?: object) =>
     fetch(route(id) + '/cancel', { method: 'POST', headers: { ...headers, ...overrides }, body: JSON.stringify(body) });
   async function launch(upload = inputId) {
@@ -198,6 +237,7 @@ export async function verifyRunCancellation(
     assert.equal(during.revision, before.revision + 1);
     assert.equal(during.run.cancel_requested_at, first.cancel_requested_at);
     assert.equal(during.capabilities.can_cancel, false);
+    await checkHistory(during, 1);
     await app.close();
     app = await start(true);
     const done = await terminal(queued.id);
@@ -205,6 +245,7 @@ export async function verifyRunCancellation(
     assert.equal(done.revision, during.revision + 1);
     assert.ok(done.nodes.every((n) => n.status === 'SKIPPED'));
     assert.equal(dispatches, 0);
+    await checkHistory(done, 1);
     const recovered = await fetch(
       origin + '/api/v1/workflow-versions/' + versionId + '/runs/by-request/' + queued.key,
       { headers },
@@ -262,6 +303,7 @@ export async function verifyRunCancellation(
       assert.equal(during.revision, before.revision + 1);
       assert.equal(during.run.cancel_requested_at, ack.cancel_requested_at);
       assert.equal(during.capabilities.can_cancel, false);
+      if (phase === 'probe' && step === 2) await checkHistory(during, step);
       const probe = await fetch(origin + '/internal/v1/attempts/' + lastAttempt + '/cancellation', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -287,6 +329,7 @@ export async function verifyRunCancellation(
       assert.equal(done.run.status, 'CANCELLED');
       assert.equal(done.intermediate_files.length, 1);
       assert.equal(done.results.length, 0);
+      await checkHistory(done, 2);
       const detail = await fetch(route(done.run.id) + '/nodes/' + done.nodes[1]?.node_id, { headers });
       assert.equal(detail.status, 200);
       const attempt = z

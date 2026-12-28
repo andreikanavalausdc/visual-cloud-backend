@@ -22,6 +22,16 @@ const workflowResponse = z.object({ id: z.uuid(), name: z.string(), archived_at:
 export class WorkflowsClient {
   constructor(@Inject(RUNS_SETTINGS) private readonly settings: RunsEnvironment) {}
 
+  // Owner metadata remains readable after archival, including for a workflow with no runs.
+  async readMetadata(id: string, session: SessionCredentials): Promise<z.infer<typeof workflowResponse>> {
+    const workflow = await readJson(this.settings.WORKFLOWS_ORIGIN + '/api/v1/workflows/' + id, workflowResponse, {
+      headers: { Cookie: session.cookieName + '=' + session.token },
+      signal: AbortSignal.timeout(3000),
+    });
+    if (!workflow || workflow.id !== id) throw new RunUnavailableError();
+    return workflow;
+  }
+
   async readWorkflow(id: string, session: SessionCredentials): Promise<PublishedWorkflow> {
     const base = this.settings.WORKFLOWS_ORIGIN + '/api/v1';
     const headers = { Cookie: session.cookieName + '=' + session.token };
@@ -32,11 +42,8 @@ export class WorkflowsClient {
     if (!version || version.id !== id) {
       throw new RunUnavailableError();
     }
-    const workflow = await readJson(base + '/workflows/' + version.workflow_id, workflowResponse, {
-      headers,
-      signal: AbortSignal.timeout(3000),
-    });
-    if (!workflow || workflow.id !== version.workflow_id || workflow.archived_at !== null) {
+    const workflow = await this.readMetadata(version.workflow_id, session);
+    if (workflow.archived_at !== null) {
       throw new RunUnavailableError();
     }
     return {

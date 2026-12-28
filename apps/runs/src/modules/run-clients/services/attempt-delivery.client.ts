@@ -4,7 +4,7 @@ import { z } from 'zod';
 import type { RunsEnvironment } from '../../../configs/schema.config';
 import { RUNS_SETTINGS } from '../../../configs/schema.config';
 import type { CompletedAttempt } from '../../../domain/run/contracts/attempt.types';
-import { attemptErrorCode } from '../../../domain/run/contracts/attempt.types';
+import { attemptErrorCode, attemptErrorMessages as safeErrors } from '../../../domain/run/contracts/attempt.types';
 import type { DispatchableAttempt } from '../../../domain/run/contracts/attempt-dispatch.types';
 import { mapAttemptJobSourceToDispatch } from '../../../domain/run/helpers/map-attempt-job-source-to-dispatch.helper';
 import { matchesImageOutput } from '../../../domain/selection/helpers/image-workload.helper';
@@ -17,16 +17,6 @@ const attemptResult = z.discriminatedUnion('outcome', [
   z.object({ ...resultEnvelope, outcome: z.literal('SUCCEEDED'), output: z.object({ upload_id: z.uuid() }) }),
   z.object({ ...resultEnvelope, outcome: z.literal('FAILED'), error: z.object({ code: attemptErrorCode }) }),
 ]);
-
-const safeErrors: Record<z.infer<typeof attemptErrorCode>, string> = {
-  INPUT_IMAGE_INVALID: 'Invalid or unsupported image',
-  INPUT_CSV_INVALID: 'Input CSV is invalid',
-  INPUT_COLUMN_MISSING: 'Required column is missing',
-  INPUT_NUMBER_INVALID: 'Filter column must contain a finite decimal number',
-  INPUT_COLUMN_CONFLICT: 'Target column already exists',
-  INPUT_UNAVAILABLE: 'Attempt input is unavailable',
-  OUTPUT_INVALID: 'Output file could not be accepted',
-};
 
 const localTimeout: CompletedAttempt = {
   outcome: 'FAILED',

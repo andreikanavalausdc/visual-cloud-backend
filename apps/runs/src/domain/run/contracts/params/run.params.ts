@@ -9,6 +9,14 @@ export interface RunParams {
   id: string;
 }
 
+export interface RunHistoryParams {
+  ownerId: string;
+  workflowId: string;
+  cursor?: string;
+}
+
+export const runHistoryPageSize = 50;
+
 export interface RunEventsParams extends RunParams {
   afterRevision: number;
 }

@@ -9,10 +9,11 @@ import { WebController } from '../../../../../../libs/shared/src/decorators/web-
 import { AuthClient } from '../../../../../../libs/shared/src/modules/auth-client/services/auth-client.service';
 import type { RunsEnvironment } from '../../../configs/schema.config';
 import { RUNS_SETTINGS } from '../../../configs/schema.config';
-import { cancelRunDTO, createRunDTO, eventRevisionDTO, forecastDTO } from '../contracts/dto/run.dto';
+import { cancelRunDTO, createRunDTO, eventRevisionDTO, forecastDTO, runHistoryDTO } from '../contracts/dto/run.dto';
 import type { SessionCredentials } from '../contracts/params/run.params';
 import type { ForecastSetRTO } from '../contracts/rto/forecast.rto';
 import type { AcceptedRunRTO, CancellationRequestedRTO, RunSnapshotRTO } from '../contracts/rto/run.rto';
+import type { RunHistoryRTO } from '../contracts/rto/run-history.rto';
 import type { RunNodeRTO } from '../contracts/rto/run-node.rto';
 import { resourceId } from '../contracts/run-identity.schema';
 import { isActiveRunStatus } from '../contracts/run-status.types';
@@ -22,9 +23,11 @@ import {
   ApiGetRun,
   ApiRunEvents,
   ApiRunForecast,
+  ApiRunHistory,
   ApiRunNode,
 } from '../decorators/run-swagger.decorator';
 import { mapForecastSetToRTO } from '../helpers/map-forecast-set-to-rto.helper';
+import { mapRunHistoryToRTO } from '../helpers/map-run-history-to-rto.helper';
 import { mapRunNodeToRTO } from '../helpers/map-run-node-to-rto.helper';
 import { mapAcceptedRunToRTO, mapRunSnapshotToRTO } from '../helpers/map-run-snapshot-to-rto.helper';
 import { parseRunDTO } from '../helpers/parse-run-dto.helper';
@@ -137,6 +140,16 @@ export class RunsController {
       })
       .catch(toRunHttpError);
     return mapAcceptedRunToRTO(run);
+  }
+
+  @Get('runs')
+  @Header('Cache-Control', 'no-store')
+  @ApiRunHistory()
+  async history(@Req() request: Request, @Query() query: unknown): Promise<RunHistoryRTO> {
+    const { ownerId, session } = await this.authenticate(request);
+    const { workflow_id: workflowId, cursor } = parseRunDTO(runHistoryDTO, query);
+    const page = await this.runs.history({ ownerId, workflowId, cursor }, session).catch(toRunHttpError);
+    return mapRunHistoryToRTO(page);
   }
 
   @Get('runs/:id')

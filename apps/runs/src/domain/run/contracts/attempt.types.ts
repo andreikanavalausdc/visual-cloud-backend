@@ -25,8 +25,24 @@ export const attemptErrorCode = z.enum([
   'INPUT_UNAVAILABLE',
   'OUTPUT_INVALID',
 ]);
-type ExecutorRejectionCode =
-  'EXECUTOR_JOB_REJECTED' | 'EXECUTOR_JOB_TOO_LARGE' | 'EXECUTOR_CONFIGURATION_ERROR' | 'EXECUTOR_ENVIRONMENT_FAILED';
+
+export const attemptErrorMessages: Record<z.infer<typeof attemptErrorCode>, string> = {
+  INPUT_IMAGE_INVALID: 'Invalid or unsupported image',
+  INPUT_CSV_INVALID: 'Input CSV is invalid',
+  INPUT_COLUMN_MISSING: 'Required column is missing',
+  INPUT_NUMBER_INVALID: 'Filter column must contain a finite decimal number',
+  INPUT_COLUMN_CONFLICT: 'Target column already exists',
+  INPUT_UNAVAILABLE: 'Attempt input is unavailable',
+  OUTPUT_INVALID: 'Output file could not be accepted',
+};
+
+export const executorRejectionCode = z.enum([
+  'EXECUTOR_JOB_REJECTED',
+  'EXECUTOR_JOB_TOO_LARGE',
+  'EXECUTOR_CONFIGURATION_ERROR',
+  'EXECUTOR_ENVIRONMENT_FAILED',
+]);
+type ExecutorRejectionCode = z.infer<typeof executorRejectionCode>;
 
 export type CompletedAttempt =
   | { outcome: 'CANCELLED' }
