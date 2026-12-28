@@ -34,6 +34,11 @@ for loopback development.
 For a manual check, log in, send the session cookie to the session route, log out, and repeat the session request with
 the original cookie. Expect `200 → 200 → 204 → 401`.
 
+Login, session and profile responses advertise `capabilities.history: true` for the
+[workflow run history API](runs.md#workflow-run-history). Use the workflow ID from the library, not a version ID.
+If the flag is absent or false on an older deployment, keep the history list hidden. Refresh the session after
+an upgrade. The flag describes feature availability. Runs still verifies ownership on each request.
+
 ### Profile editing
 
 Show editing controls when `capabilities.profile_editing === true`. Login, session and profile responses retain

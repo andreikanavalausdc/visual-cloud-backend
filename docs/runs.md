@@ -32,6 +32,9 @@ returns `409 FORECAST_STALE`. An accepted request remains replayable after expir
 
 ### Workflow run history
 
+Auth advertises this list with `capabilities.history: true`. Deploy the Runs history migration and endpoint
+before enabling the flag in Auth. Existing run detail and event routes work independently of the flag.
+
 Call `GET /api/v1/runs?workflow_id=<workflow UUID>` with the session cookie. Use the workflow ID from
 the library, not the ID of an individual version. Runs checks ownership with Workflows and reads only this
 owner's runs across all versions. Archived workflows remain readable. Expired files do not affect the list.

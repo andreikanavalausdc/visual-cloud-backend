@@ -44,7 +44,7 @@ export async function verifyProfile(
           display_name: z.string().optional(),
           avatar_color: z.string().optional(),
         }),
-        capabilities: z.looseObject({ profile_editing: z.literal(true) }),
+        capabilities: z.looseObject({ profile_editing: z.literal(true), history: z.literal(true) }),
       })
       .parse(body);
   }

@@ -448,6 +448,7 @@ await test('BE-03 Users and Auth over HTTP with isolated PostgreSQL databases', 
           registration: z.boolean(),
           workflow_management: z.literal(true),
           json_to_csv: z.literal(true),
+          history: z.literal(true),
           cancellation: z.literal(false),
         }),
       })
@@ -470,7 +471,7 @@ await test('BE-03 Users and Auth over HTTP with isolated PostgreSQL databases', 
     authOrigin = await authApp.getUrl();
     const response = await authFetch('session', { headers: { Cookie: cookie } });
     assert.equal(response.status, 200);
-    await response.json();
+    z.object({ capabilities: z.object({ history: z.literal(true) }) }).parse(await response.json());
 
     const forgedLogout = await authFetch('logout', {
       method: 'POST',
@@ -669,7 +670,11 @@ await test('BE-03 Users and Auth over HTTP with isolated PostgreSQL databases', 
     const session = await authFetch('session', { headers: { Cookie: other } });
     const registered = z.object({
       user: z.strictObject({ id: z.uuid(), email: z.literal(signup.email), username: z.literal(signup.username) }),
-      capabilities: z.object({ registration: z.literal(true), cancellation: z.literal(true) }),
+      capabilities: z.object({
+        registration: z.literal(true),
+        cancellation: z.literal(true),
+        history: z.literal(true),
+      }),
     });
     assert.deepEqual(registered.parse(await session.json()), registered.parse(await login.json()));
 
