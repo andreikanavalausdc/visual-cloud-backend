@@ -5,7 +5,7 @@ export const sessionFeatureFlags = {
   profile_editing: true,
   workflow_management: true,
   json_to_csv: true,
-  history: false,
+  history: true,
   detailed_measurements: false,
   cancellation: false,
   mobile_saved_run: false,
