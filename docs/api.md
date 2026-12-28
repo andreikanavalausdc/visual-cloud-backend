@@ -305,7 +305,7 @@ The source and CSV must each fit in 10 MiB. Send the original name and bytes aga
 
 Browser requests carry the Auth session cookie. Upload POSTs also require the configured `Origin`. An accepted file has
 valid UTF-8 CSV or static JPEG/PNG content and is at most 10 MiB. A malformed or unfinished transfer creates no available upload.
-Reusing a key with identical bytes and filename returns the original upload if its stored bytes still match the
+Reusing a key with identical bytes and filename returns the unexpired upload if its stored bytes still match the
 recorded checksum. A changed request returns HTTP 409. Missing or corrupted bytes return HTTP 404. The internal
 routes use `Authorization: Bearer <UPLOADS_INTERNAL_TOKEN>`. The calling service supplies the owner and attempt IDs
 from its own attempt record. For public downloads, Uploads derives the owner from the session cookie and verifies
@@ -315,12 +315,31 @@ PostgreSQL stores the checksum, size, owner, and request or attempt binding. The
 If metadata publication has an uncertain outcome, the service preserves the written object so retries can recover a
 committed upload. Keep the directory alongside the Uploads database when backing up or moving a local environment.
 
+### File retention
+
+Each input, intermediate and final file has its own exclusive UTC deadline. PostgreSQL assigns
+`expires_at = created_at + 720 hours` on publication, including converted JSON files. A read, retry, new run
+or request-key recovery never extends the original deadline. Show it before expiry. At or after that instant,
+Uploads returns `410 UPLOAD_EXPIRED` to the owner for file access, including download and request recovery.
+Other owners still receive 404. Executors cannot read the file. A new forecast or run using the expired input
+returns `404 RESOURCE_UNAVAILABLE`. Retrying an accepted run with its original key still recovers its ID.
+
+Runs shows `state=EXPIRED`, `availability.can_download=false` and `reason=UPLOAD_EXPIRED` when reading
+snapshots, node details and replayed events. An already open client must recheck the timestamp even if no
+new run revision arrives. Close any preview, hide file actions and ask for a new input before another launch.
+The run outcome, graph, execution decisions, history and measurements remain available.
+
+Uploads migration 1796515200018 backfills missing dates from each row's creation instant, preserving explicit
+dates. Runs derives the same deadline for legacy snapshots with a null date at read time. Old records and
+event payloads are not rewritten in Runs. The Uploads storage state may remain COMPLETE after access ends.
+This policy does not erase stored bytes, backups or copies already downloaded.
+
 ### Result previews (BE-14.7)
 
 Use the existing session and `GET /api/v1/uploads/:id/download` on demand. A successful response is HTTP 200 with
 the **entire file** as an attachment, `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`. The API has
 no byte-range or row-limit contract. Check the run's upload metadata **before** fetching. Require `state=COMPLETE`,
-`availability.can_download=true` and a future or null `expires_at` for both actions.
+`availability.can_download=true` and a future `expires_at` for both actions on this version.
 
 | Media | Client preview limits (inclusive)                         | Response type               |
 | ----- | --------------------------------------------------------- | --------------------------- |

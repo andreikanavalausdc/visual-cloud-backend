@@ -6,7 +6,8 @@ import type { OwnerUploadParams, UploadRequestParams } from '../contracts/params
 import type { Upload } from '../entities/upload.schema';
 import { uploadSchema } from '../entities/upload.schema';
 
-type NewUpload = Omit<Upload, 'createdAt'>;
+// PostgreSQL assigns both instants together when publishing the verified bytes.
+type NewUpload = Omit<Upload, 'createdAt' | 'expiresAt'>;
 
 @Injectable()
 export class UploadsRepository {
@@ -23,7 +24,7 @@ export class UploadsRepository {
         size: upload.sizeBytes,
       })
       .andWhere("u.mediaKind = 'CSV' AND u.state = 'COMPLETE' AND u.sourceAttemptId IS NULL")
-      .andWhere('(u.expiresAt IS NULL OR u.expiresAt > CURRENT_TIMESTAMP)')
+      .andWhere('u.expiresAt > CURRENT_TIMESTAMP')
       .orderBy('u.createdAt', 'DESC')
       .addOrderBy('u.id', 'DESC')
       .take(1000)

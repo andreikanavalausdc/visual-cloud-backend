@@ -19,6 +19,7 @@ import uploadsEntity from '../apps/uploads/src/domain/upload/entities/upload.sch
 import uploadsRepository from '../apps/uploads/src/domain/upload/repositories/uploads.repository.js';
 import databaseConfig from '../libs/shared/src/configs/database.config.js';
 import { animatedPng, invalidPngs, splitPng } from './png-fixtures.mjs';
+import { verifyUploadRetentionMigration } from './upload-retention-migration.cases.mjs';
 
 const uploadResponse = z.object({
   id: z.uuid(),
@@ -28,17 +29,23 @@ const uploadResponse = z.object({
   decoded_pixels: z.null(),
   state: z.literal('COMPLETE'),
   created_at: z.iso.datetime(),
-  expires_at: z.null(),
+  expires_at: z.iso.datetime(),
   availability: z.object({ can_download: z.literal(true), reason: z.null() }),
   validation: z.object({ state: z.literal('PASSED'), safe_message: z.null() }),
 });
 const outputReference = z.strictObject({ upload_id: z.uuid() });
 
+function assertRetention(file: { created_at: string; expires_at: string }) {
+  assert.equal(Date.parse(file.expires_at) - Date.parse(file.created_at), 720 * 60 * 60 * 1000);
+}
+
 async function readUpload(response: Response, status: number): Promise<z.infer<typeof uploadResponse>> {
   assert.equal(response.status, status);
   const payload: unknown = await response.json();
   assert.ok(payload && typeof payload === 'object' && !('storage_key' in payload) && !('sha256' in payload));
-  return uploadResponse.parse(payload);
+  const file = uploadResponse.parse(payload);
+  assertRetention(file);
+  return file;
 }
 
 async function assertError(response: Response, status: number, code: string): Promise<void> {
@@ -101,8 +108,11 @@ await test('BE-05 Uploads over HTTP, PostgreSQL and a private file directory', a
     authServer.once('error', reject).listen(0, '127.0.0.1', ready);
   });
 
+  await t.test('NFR08 backfills only missing dates and accepts old writers across DST changes', () =>
+    verifyUploadRetentionMigration(admin, settings),
+  );
   await db.initialize();
-  assert.equal((await db.runMigrations()).length, 3);
+  assert.equal((await db.runMigrations()).length, 4);
   assert.equal((await db.runMigrations()).length, 0);
   const uploads = db.getRepository(uploadsEntity.uploadSchema);
   const appOrigin = 'http://127.0.0.1:3800';
@@ -311,6 +321,67 @@ await test('BE-05 Uploads over HTTP, PostgreSQL and a private file directory', a
     assert.equal(accepted.size_bytes, 4);
   });
 
+  await t.test('NFR08 denies access at the exact expiry instant without removing stored bytes', async (context) => {
+    const key = randomUUID();
+    const file = await readUpload(await send(key), 201);
+    const url = origin + publicPath + '/' + file.id;
+    const expiry = Date.parse(file.expires_at);
+    // Only the application clock is stubbed. PostgreSQL and the operating system keep their own clocks.
+    let instant = expiry - 1;
+    context.mock.method(Date, 'now', () => instant);
+    assert.deepEqual(await readUpload(await lookup(key), 200), file);
+    assert.deepEqual(await readUpload(await send(key), 201), file);
+    await assertAttachment(
+      await fetch(url + '/download', { headers: ownerHeaders }),
+      'input.csv',
+      'text/csv; charset=utf-8',
+      Buffer.from(content),
+    );
+    instant = expiry;
+    await assertError(await lookup(key), 410, 'UPLOAD_EXPIRED');
+    await assertError(await lookup(key, otherCookie), 404, 'RESOURCE_UNAVAILABLE');
+    await assertError(await send(key), 410, 'UPLOAD_EXPIRED');
+    for (const path of [url, url + '/download']) {
+      await assertError(await fetch(path, { headers: ownerHeaders }), 410, 'UPLOAD_EXPIRED');
+      await assertError(await fetch(path, { headers: { Cookie: otherCookie } }), 404, 'RESOURCE_UNAVAILABLE');
+    }
+    const internal = origin + '/internal/v1/uploads/' + file.id;
+    for (const path of [internal, internal + '/run-input']) {
+      await assertError(await fetch(path + '?owner_id=' + ownerId, { headers: authHeaders }), 410, 'UPLOAD_EXPIRED');
+      await assertError(
+        await fetch(path + '?owner_id=' + otherId, { headers: authHeaders }),
+        404,
+        'RESOURCE_UNAVAILABLE',
+      );
+    }
+    const row = await uploads.findOneByOrFail({ id: file.id });
+    assert.equal(row.state, 'COMPLETE');
+    assert.equal(row.expiresAt?.getTime(), expiry);
+    assert.equal(await readFile(join(storageDir, row.storageKey + '.csv'), 'utf8'), content);
+  });
+
+  await t.test('NFR08 excludes expired JSON imports from CSV forecast history and retries', async () => {
+    const key = randomUUID();
+    const source = '[{"item":"historical","price":23}]';
+    const first = await readUpload(await send(key, source, 'prices.json'), 201);
+    const fresh = await readUpload(await send(randomUUID(), 'item,price\nhistorical,23\n'), 201);
+    const history = async () => {
+      const path = origin + '/internal/v1/uploads/' + fresh.id + '/run-input?owner_id=' + ownerId;
+      const response = await fetch(path, { headers: { ...authHeaders, 'x-forecast-history': 'csv' } });
+      assert.equal(response.status, 200);
+      return z.object({ matching_input_ids: z.array(z.uuid()) }).parse(await response.json()).matching_input_ids;
+    };
+    assert.deepEqual(new Set(await history()), new Set([fresh.id, first.id]));
+    await db.query(
+      `UPDATE uploads SET created_at=now()-interval '721 hours', expires_at=now()-interval '1 hour' WHERE id=$1`,
+      [first.id],
+    );
+    assert.deepEqual(await history(), [fresh.id]);
+    await assertError(await send(key, source, 'prices.json'), 410, 'UPLOAD_EXPIRED');
+    await assertError(await lookup(key), 410, 'UPLOAD_EXPIRED');
+    assert.equal(await uploads.countBy({ uploadRequestKey: key }), 1);
+  });
+
   await t.test('checks expiry and deletion at download time without revealing the file to another owner', async () => {
     const accepted = await readUpload(await send(randomUUID()), 201);
     const url = origin + publicPath + '/' + accepted.id + '/download';
@@ -455,6 +526,53 @@ await test('BE-05 Uploads over HTTP, PostgreSQL and a private file directory', a
     assert.equal(await uploads.countBy({ sourceAttemptId: attemptId }), 1);
   });
 
+  await t.test(
+    'NFR08 applies 720 hours to intermediate and final files without renewal on attempt replay',
+    async () => {
+      for (const filename of ['intermediate.png', 'export.csv']) {
+        const image = filename.endsWith('.png');
+        const bytes = image ? Buffer.from(splitPng) : Buffer.from(content);
+        const attempt = randomUUID();
+        const path = origin + '/internal/v1/attempts/' + attempt + '/output';
+        const register = () => {
+          const form = new FormData();
+          form.set('owner_id', ownerId);
+          if (image) form.set('image_format', 'PNG');
+          form.set('file', new Blob([bytes]), filename);
+          return fetch(path, { method: 'POST', headers: authHeaders, body: form });
+        };
+        const output = async () => {
+          const response = await register();
+          assert.equal(response.status, 201);
+          return outputReference.parse(await response.json()).upload_id;
+        };
+        const read = (owner: string) => fetch(path + '?owner_id=' + owner, { headers: authHeaders });
+        const metadata = async () => {
+          const response = await read(ownerId);
+          assert.equal(response.status, 200);
+          const schema = uploadResponse.pick({ id: true, created_at: true, expires_at: true });
+          return schema.parse(await response.json());
+        };
+        const id = await output();
+        const first = await metadata();
+        assert.equal(first.id, id);
+        assertRetention(first);
+        assert.equal(await output(), id);
+        assert.deepEqual(await metadata(), first);
+        await db.query(
+          `UPDATE uploads SET created_at=now()-interval '721 hours', expires_at=now()-interval '1 hour' WHERE id=$1`,
+          [id],
+        );
+        await assertError(await read(ownerId), 410, 'UPLOAD_EXPIRED');
+        await assertError(await read(otherId), 404, 'RESOURCE_UNAVAILABLE');
+        await assertError(await register(), 410, 'UPLOAD_EXPIRED');
+        const record = await uploads.findOneByOrFail({ sourceAttemptId: attempt });
+        assert.equal(record.id, id);
+        assert.deepEqual(await readFile(join(storageDir, record.storageKey + (image ? '.png' : '.csv'))), bytes);
+      }
+    },
+  );
+
   await t.test('BE-14.7 delivers the entire quoted CSV even when the client requests a byte range', async () => {
     const csv = '\uFEFFid;notes\r\n1;"first; line\r\nsecond ""line"""\r\n' + '2;ok\r\n'.repeat(50);
     const form = new FormData();
@@ -493,6 +611,7 @@ await test('BE-05 Uploads over HTTP, PostgreSQL and a private file directory', a
           size_bytes: z.literal(bytes.length),
         })
         .parse(await response.json());
+      assertRetention(metadata);
       const image = await fetch(origin + publicPath + '/' + metadata.id + '/download', { headers: ownerHeaders });
       await assertAttachment(image, name, 'image/' + format.toLowerCase(), bytes);
     }

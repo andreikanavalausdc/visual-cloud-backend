@@ -18,7 +18,10 @@ export function uploadOpenApiSchema(includeExpired = false) {
     original_name: { type: 'string' },
     size_bytes: { type: 'integer', minimum: 1, maximum: maxFileBytes },
     created_at: timestampSchema,
-    expires_at: { ...timestampSchema, nullable: true },
+    expires_at: {
+      ...timestampSchema,
+      description: 'Exclusive UTC deadline. New files expire 720 hours after their own creation.',
+    },
     validation: objectSchema({ state: { type: 'string', enum: ['PASSED'] }, safe_message: nullSchema }),
     state: { type: 'string', enum: includeExpired ? ['COMPLETE', 'EXPIRED'] : ['COMPLETE'] },
     availability: includeExpired ? { oneOf: [available, expired] } : available,

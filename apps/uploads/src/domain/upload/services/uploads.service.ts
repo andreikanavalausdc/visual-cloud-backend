@@ -91,7 +91,6 @@ export class UploadsService {
         sha256,
         jsonRequestSha256,
         state: 'COMPLETE',
-        expiresAt: null,
         uploadRequestKey: input.kind === 'input' ? input.uploadRequestKey : null,
         sourceAttemptId: input.kind === 'output' ? input.attemptId : null,
       })
@@ -174,7 +173,7 @@ export class UploadsService {
     if (upload.state === 'DELETED') {
       throw new UploadError('UPLOAD_DELETED');
     }
-    if (upload.state === 'EXPIRED' || (upload.expiresAt !== null && upload.expiresAt.getTime() <= Date.now())) {
+    if (upload.state === 'EXPIRED' || upload.expiresAt.getTime() <= Date.now()) {
       throw new UploadError('UPLOAD_EXPIRED');
     }
     const content = await this.storage
@@ -183,6 +182,8 @@ export class UploadsService {
     if (!content || content.length !== upload.sizeBytes || checksum(content) !== upload.sha256) {
       throw new UploadError('RESOURCE_UNAVAILABLE');
     }
+    // Reading a large file can straddle the deadline.
+    if (upload.expiresAt.getTime() <= Date.now()) throw new UploadError('UPLOAD_EXPIRED');
     return { upload, content };
   }
 }

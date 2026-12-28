@@ -21,7 +21,10 @@ export const imageFileMetadata = fileMetadata
     decoded_pixels: z.int().positive().max(maxImagePixels),
   })
   .refine((file) => file.width * file.height === file.decoded_pixels);
-export type FileMetadataRTO = z.infer<typeof csvFileMetadata> | z.infer<typeof imageFileMetadata>;
+// Historical snapshots can contain null, but both public response mappers supply a deadline.
+export type FileMetadataRTO = (z.infer<typeof csvFileMetadata> | z.infer<typeof imageFileMetadata>) & {
+  expires_at: string;
+};
 export interface AvailableFileRTO {
   state: 'COMPLETE';
   availability: { can_download: true; reason: null };

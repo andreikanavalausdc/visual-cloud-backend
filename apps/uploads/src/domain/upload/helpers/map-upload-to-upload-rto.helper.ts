@@ -8,7 +8,7 @@ export function mapUploadToRTO(upload: Upload): UploadRTO {
     size_bytes: upload.sizeBytes,
     state: 'COMPLETE',
     created_at: upload.createdAt.toISOString(),
-    expires_at: upload.expiresAt?.toISOString() ?? null,
+    expires_at: upload.expiresAt.toISOString(),
     availability: { can_download: true, reason: null },
     validation: { state: 'PASSED', safe_message: null },
   } satisfies Pick<
