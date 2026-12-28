@@ -11,6 +11,7 @@ import type { OwnerUploadParams, UploadRequestParams } from '../contracts/params
 import type { Upload } from '../entities/upload.schema';
 import { UploadError } from '../exceptions/upload.error';
 import { csvShape } from '../helpers/csv-shape.helper';
+import { jsonToCsv } from '../helpers/json-to-csv.helper';
 import { validateCsv } from '../helpers/validate-csv.helper';
 import { validateImage } from '../helpers/validate-image.helper';
 import { UploadsRepository } from '../repositories/uploads.repository';
@@ -37,11 +38,30 @@ export class UploadsService {
     private readonly storage: FileStorageService,
   ) {}
 
-  async register(input: RegisterUploadInput): Promise<Upload> {
-    const sizeBytes = input.content.length;
-    if (sizeBytes > maxUploadBytes) {
+  async register(source: RegisterUploadInput): Promise<Upload> {
+    if (source.content.length > maxUploadBytes) {
       throw new UploadError('UPLOAD_TOO_LARGE');
     }
+    // Only browser inputs may be converted. Attempts must publish their declared format.
+    const isJson = source.kind === 'input' && source.originalName.toLowerCase().endsWith('.json');
+    // Different JSON requests can produce identical CSV. Keep their retry identity
+    // separate from the checksum used for downloads and forecast matching.
+    const jsonRequestSha256 = isJson
+      ? createHash('sha256').update(source.originalName).update('\0').update(source.content).digest('hex')
+      : null;
+    const input = isJson
+      ? {
+          ...source,
+          originalName:
+            source.originalName
+              .slice(0, -5)
+              .slice(0, 246)
+              .replace(/[\uD800-\uDBFF]$/, '') + '.json.csv',
+          content: jsonToCsv(source.content),
+        }
+      : source;
+    const sizeBytes = input.content.length;
+    if (sizeBytes > maxUploadBytes) throw new UploadError('UPLOAD_TOO_LARGE');
     const extension = extname(input.originalName.toLowerCase());
     const format = formatsByExtension.get(extension || input.originalName.toLowerCase());
     if (!format) throw new UploadError('UNSUPPORTED_FILE_TYPE');
@@ -52,7 +72,7 @@ export class UploadsService {
     const sha256 = checksum(input.content);
     const existing = await this.findRegisteredUpload(input);
     if (existing) {
-      return this.resolveRetry(existing, input, sha256);
+      return this.resolveRetry(existing, input, sha256, jsonRequestSha256);
     }
     const metadata = format === 'CSV' ? this.validateCsvFile(input) : await validateImage(input.content, format);
 
@@ -69,8 +89,8 @@ export class UploadsService {
         ...metadata,
         sizeBytes,
         sha256,
+        jsonRequestSha256,
         state: 'COMPLETE',
-        expiresAt: null,
         uploadRequestKey: input.kind === 'input' ? input.uploadRequestKey : null,
         sourceAttemptId: input.kind === 'output' ? input.attemptId : null,
       })
@@ -80,7 +100,7 @@ export class UploadsService {
     }
 
     await this.storage.remove(storageKey, metadata.imageFormat).catch(storageUnavailable);
-    return this.resolveRetry(await this.findRegisteredUpload(input), input, sha256);
+    return this.resolveRetry(await this.findRegisteredUpload(input), input, sha256, jsonRequestSha256);
   }
 
   async getById(params: OwnerUploadParams): Promise<Upload> {
@@ -126,11 +146,21 @@ export class UploadsService {
       : this.repository.findAttemptOutput({ sourceAttemptId: input.attemptId });
   }
 
-  private async resolveRetry(upload: Upload | null, input: RegisterUploadInput, sha256: string): Promise<Upload> {
+  private async resolveRetry(
+    upload: Upload | null,
+    input: RegisterUploadInput,
+    sha256: string,
+    jsonRequestSha256: string | null,
+  ): Promise<Upload> {
     if (!upload) {
       throw new UploadError('SERVICE_UNAVAILABLE');
     }
-    if (upload.ownerId !== input.ownerId || upload.originalName !== input.originalName || upload.sha256 !== sha256) {
+    if (
+      upload.ownerId !== input.ownerId ||
+      upload.originalName !== input.originalName ||
+      upload.sha256 !== sha256 ||
+      upload.jsonRequestSha256 !== jsonRequestSha256
+    ) {
       throw new UploadError(input.kind === 'input' ? 'REQUEST_KEY_CONFLICT' : 'ATTEMPT_OUTPUT_CONFLICT');
     }
     return (await this.requireAvailable(upload)).upload;
@@ -143,7 +173,7 @@ export class UploadsService {
     if (upload.state === 'DELETED') {
       throw new UploadError('UPLOAD_DELETED');
     }
-    if (upload.state === 'EXPIRED' || (upload.expiresAt !== null && upload.expiresAt.getTime() <= Date.now())) {
+    if (upload.state === 'EXPIRED' || upload.expiresAt.getTime() <= Date.now()) {
       throw new UploadError('UPLOAD_EXPIRED');
     }
     const content = await this.storage
@@ -152,6 +182,8 @@ export class UploadsService {
     if (!content || content.length !== upload.sizeBytes || checksum(content) !== upload.sha256) {
       throw new UploadError('RESOURCE_UNAVAILABLE');
     }
+    // Reading a large file can straddle the deadline.
+    if (upload.expiresAt.getTime() <= Date.now()) throw new UploadError('UPLOAD_EXPIRED');
     return { upload, content };
   }
 }

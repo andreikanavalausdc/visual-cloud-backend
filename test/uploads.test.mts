@@ -19,6 +19,7 @@ import uploadsEntity from '../apps/uploads/src/domain/upload/entities/upload.sch
 import uploadsRepository from '../apps/uploads/src/domain/upload/repositories/uploads.repository.js';
 import databaseConfig from '../libs/shared/src/configs/database.config.js';
 import { animatedPng, invalidPngs, splitPng } from './png-fixtures.mjs';
+import { verifyUploadRetentionMigration } from './upload-retention-migration.cases.mjs';
 
 const uploadResponse = z.object({
   id: z.uuid(),
@@ -28,17 +29,23 @@ const uploadResponse = z.object({
   decoded_pixels: z.null(),
   state: z.literal('COMPLETE'),
   created_at: z.iso.datetime(),
-  expires_at: z.null(),
+  expires_at: z.iso.datetime(),
   availability: z.object({ can_download: z.literal(true), reason: z.null() }),
   validation: z.object({ state: z.literal('PASSED'), safe_message: z.null() }),
 });
 const outputReference = z.strictObject({ upload_id: z.uuid() });
 
+function assertRetention(file: { created_at: string; expires_at: string }) {
+  assert.equal(Date.parse(file.expires_at) - Date.parse(file.created_at), 720 * 60 * 60 * 1000);
+}
+
 async function readUpload(response: Response, status: number): Promise<z.infer<typeof uploadResponse>> {
   assert.equal(response.status, status);
   const payload: unknown = await response.json();
   assert.ok(payload && typeof payload === 'object' && !('storage_key' in payload) && !('sha256' in payload));
-  return uploadResponse.parse(payload);
+  const file = uploadResponse.parse(payload);
+  assertRetention(file);
+  return file;
 }
 
 async function assertError(response: Response, status: number, code: string): Promise<void> {
@@ -101,8 +108,11 @@ await test('BE-05 Uploads over HTTP, PostgreSQL and a private file directory', a
     authServer.once('error', reject).listen(0, '127.0.0.1', ready);
   });
 
+  await t.test('NFR08 backfills only missing dates and accepts old writers across DST changes', () =>
+    verifyUploadRetentionMigration(admin, settings),
+  );
   await db.initialize();
-  assert.equal((await db.runMigrations()).length, 2);
+  assert.equal((await db.runMigrations()).length, 4);
   assert.equal((await db.runMigrations()).length, 0);
   const uploads = db.getRepository(uploadsEntity.uploadSchema);
   const appOrigin = 'http://127.0.0.1:3800';
@@ -268,6 +278,121 @@ await test('BE-05 Uploads over HTTP, PostgreSQL and a private file directory', a
     assert.deepEqual(await readUpload(await send(key), 201), accepted);
   });
 
+  await t.test('imports JSON once, verifies CSV bytes and keeps the original retry identity private', async () => {
+    const key = randomUUID();
+    const source = '[{"item":"a,b","price":11},{"price":8,"item":"C"}]';
+    const csv = Buffer.from('item,price\n"a,b",11\nC,8\n');
+    const responses = await Promise.all([send(key, source, 'prices.JSON'), send(key, source, 'prices.JSON')]);
+    const [first, second] = await Promise.all(responses.map((response) => readUpload(response, 201)));
+    assert.ok(first);
+    assert.deepEqual(first, second);
+    assert.equal(first.original_name, 'prices.json.csv');
+    assert.equal(first.size_bytes, csv.length);
+    const recovered = await lookup(key);
+    assert.doesNotMatch(await recovered.clone().text(), /sha256|jsonRequest|storage_key/);
+    assert.deepEqual(await readUpload(recovered, 200), first);
+    const url = origin + publicPath + '/' + first.id + '/download';
+    await assertAttachment(
+      await fetch(url, { headers: ownerHeaders }),
+      first.original_name,
+      'text/csv; charset=utf-8',
+      csv,
+    );
+    await assertError(await fetch(url, { headers: { Cookie: otherCookie } }), 404, 'RESOURCE_UNAVAILABLE');
+    await assertError(await lookup(key, otherCookie), 404, 'RESOURCE_UNAVAILABLE');
+    await assertError(await send(key, source + ' ', 'prices.JSON'), 409, 'REQUEST_KEY_CONFLICT');
+    await assertError(await send(key, source, 'prices.json'), 409, 'REQUEST_KEY_CONFLICT');
+    await assertError(await send(key, csv.toString(), first.original_name), 409, 'REQUEST_KEY_CONFLICT');
+    const row = await uploads.findOneByOrFail({ id: first.id });
+    assert.equal(row.sha256, createHash('sha256').update(csv).digest('hex'));
+    assert.ok(row.jsonRequestSha256);
+  });
+
+  await t.test('rejects malformed, nested and oversized JSON with no usable upload', async () => {
+    const key = randomUUID();
+    for (const body of ['[', '[]', '[{"x":1},{"y":2}]', '[{"x":null}]', '[{"x":[1]}]', '[{"x":1,"x":2}]']) {
+      await assertError(await send(key, body, 'test.json'), 422, 'INVALID_JSON');
+    }
+    await assertError(await send(key, new Uint8Array([0xc3, 0x28]), 'test.json'), 422, 'INVALID_JSON');
+    const limit = '[{"x":1}]'.padEnd(uploadTypes.maxUploadBytes);
+    await assertError(await send(key, limit + ' ', 'test.json'), 413, 'UPLOAD_TOO_LARGE');
+    await assertError(await lookup(key), 404, 'RESOURCE_UNAVAILABLE');
+    const accepted = await readUpload(await send(key, limit, 'test.json'), 201);
+    assert.equal(accepted.size_bytes, 4);
+  });
+
+  await t.test('NFR08 denies access at the exact expiry instant without removing stored bytes', async (context) => {
+    const key = randomUUID();
+    const started = Date.now();
+    const created = await send(key);
+    const serverTime = Number(created.headers.get('x-server-time-ms'));
+    assert.ok(serverTime >= started && serverTime <= Date.now());
+    assert.equal(created.headers.get('access-control-allow-origin'), appOrigin);
+    assert.match(created.headers.get('access-control-expose-headers') ?? '', /\bx-server-time-ms\b/i);
+    const file = await readUpload(created, 201);
+    const url = origin + publicPath + '/' + file.id;
+    const expiry = Date.parse(file.expires_at);
+    // Only the application clock is stubbed. PostgreSQL and the operating system keep their own clocks.
+    let instant = expiry - 1;
+    context.mock.method(Date, 'now', () => instant);
+    const before = await lookup(key);
+    assert.equal(before.headers.get('x-server-time-ms'), String(instant));
+    assert.deepEqual(await readUpload(before, 200), file);
+    assert.deepEqual(await readUpload(await send(key), 201), file);
+    await assertAttachment(
+      await fetch(url + '/download', { headers: ownerHeaders }),
+      'input.csv',
+      'text/csv; charset=utf-8',
+      Buffer.from(content),
+    );
+    instant = expiry;
+    const expired = await lookup(key);
+    assert.equal(expired.headers.get('x-server-time-ms'), String(expiry));
+    assert.match(expired.headers.get('access-control-expose-headers') ?? '', /\bx-server-time-ms\b/i);
+    await assertError(expired, 410, 'UPLOAD_EXPIRED');
+    await assertError(await lookup(key, otherCookie), 404, 'RESOURCE_UNAVAILABLE');
+    await assertError(await send(key), 410, 'UPLOAD_EXPIRED');
+    for (const path of [url, url + '/download']) {
+      await assertError(await fetch(path, { headers: ownerHeaders }), 410, 'UPLOAD_EXPIRED');
+      await assertError(await fetch(path, { headers: { Cookie: otherCookie } }), 404, 'RESOURCE_UNAVAILABLE');
+    }
+    const internal = origin + '/internal/v1/uploads/' + file.id;
+    for (const path of [internal, internal + '/run-input']) {
+      await assertError(await fetch(path + '?owner_id=' + ownerId, { headers: authHeaders }), 410, 'UPLOAD_EXPIRED');
+      await assertError(
+        await fetch(path + '?owner_id=' + otherId, { headers: authHeaders }),
+        404,
+        'RESOURCE_UNAVAILABLE',
+      );
+    }
+    const row = await uploads.findOneByOrFail({ id: file.id });
+    assert.equal(row.state, 'COMPLETE');
+    assert.equal(row.expiresAt?.getTime(), expiry);
+    assert.equal(await readFile(join(storageDir, row.storageKey + '.csv'), 'utf8'), content);
+  });
+
+  await t.test('NFR08 excludes expired JSON imports from CSV forecast history and retries', async () => {
+    const key = randomUUID();
+    const source = '[{"item":"historical","price":23}]';
+    const first = await readUpload(await send(key, source, 'prices.json'), 201);
+    const fresh = await readUpload(await send(randomUUID(), 'item,price\nhistorical,23\n'), 201);
+    const history = async () => {
+      const path = origin + '/internal/v1/uploads/' + fresh.id + '/run-input?owner_id=' + ownerId;
+      const response = await fetch(path, { headers: { ...authHeaders, 'x-forecast-history': 'csv' } });
+      assert.equal(response.status, 200);
+      return z.object({ matching_input_ids: z.array(z.uuid()) }).parse(await response.json()).matching_input_ids;
+    };
+    assert.deepEqual(new Set(await history()), new Set([fresh.id, first.id]));
+    await db.query(
+      `UPDATE uploads SET created_at=now()-interval '721 hours', expires_at=now()-interval '1 hour' WHERE id=$1`,
+      [first.id],
+    );
+    assert.deepEqual(await history(), [fresh.id]);
+    await assertError(await send(key, source, 'prices.json'), 410, 'UPLOAD_EXPIRED');
+    await assertError(await lookup(key), 410, 'UPLOAD_EXPIRED');
+    assert.equal(await uploads.countBy({ uploadRequestKey: key }), 1);
+  });
+
   await t.test('checks expiry and deletion at download time without revealing the file to another owner', async () => {
     const accepted = await readUpload(await send(randomUUID()), 201);
     const url = origin + publicPath + '/' + accepted.id + '/download';
@@ -412,6 +537,53 @@ await test('BE-05 Uploads over HTTP, PostgreSQL and a private file directory', a
     assert.equal(await uploads.countBy({ sourceAttemptId: attemptId }), 1);
   });
 
+  await t.test(
+    'NFR08 applies 720 hours to intermediate and final files without renewal on attempt replay',
+    async () => {
+      for (const filename of ['intermediate.png', 'export.csv']) {
+        const image = filename.endsWith('.png');
+        const bytes = image ? Buffer.from(splitPng) : Buffer.from(content);
+        const attempt = randomUUID();
+        const path = origin + '/internal/v1/attempts/' + attempt + '/output';
+        const register = () => {
+          const form = new FormData();
+          form.set('owner_id', ownerId);
+          if (image) form.set('image_format', 'PNG');
+          form.set('file', new Blob([bytes]), filename);
+          return fetch(path, { method: 'POST', headers: authHeaders, body: form });
+        };
+        const output = async () => {
+          const response = await register();
+          assert.equal(response.status, 201);
+          return outputReference.parse(await response.json()).upload_id;
+        };
+        const read = (owner: string) => fetch(path + '?owner_id=' + owner, { headers: authHeaders });
+        const metadata = async () => {
+          const response = await read(ownerId);
+          assert.equal(response.status, 200);
+          const schema = uploadResponse.pick({ id: true, created_at: true, expires_at: true });
+          return schema.parse(await response.json());
+        };
+        const id = await output();
+        const first = await metadata();
+        assert.equal(first.id, id);
+        assertRetention(first);
+        assert.equal(await output(), id);
+        assert.deepEqual(await metadata(), first);
+        await db.query(
+          `UPDATE uploads SET created_at=now()-interval '721 hours', expires_at=now()-interval '1 hour' WHERE id=$1`,
+          [id],
+        );
+        await assertError(await read(ownerId), 410, 'UPLOAD_EXPIRED');
+        await assertError(await read(otherId), 404, 'RESOURCE_UNAVAILABLE');
+        await assertError(await register(), 410, 'UPLOAD_EXPIRED');
+        const record = await uploads.findOneByOrFail({ sourceAttemptId: attempt });
+        assert.equal(record.id, id);
+        assert.deepEqual(await readFile(join(storageDir, record.storageKey + (image ? '.png' : '.csv'))), bytes);
+      }
+    },
+  );
+
   await t.test('BE-14.7 delivers the entire quoted CSV even when the client requests a byte range', async () => {
     const csv = '\uFEFFid;notes\r\n1;"first; line\r\nsecond ""line"""\r\n' + '2;ok\r\n'.repeat(50);
     const form = new FormData();
@@ -450,6 +622,7 @@ await test('BE-05 Uploads over HTTP, PostgreSQL and a private file directory', a
           size_bytes: z.literal(bytes.length),
         })
         .parse(await response.json());
+      assertRetention(metadata);
       const image = await fetch(origin + publicPath + '/' + metadata.id + '/download', { headers: ownerHeaders });
       await assertAttachment(image, name, 'image/' + format.toLowerCase(), bytes);
     }

@@ -271,6 +271,29 @@ Retry with the original request key after an uncertain response.
 
 ## Uploads API
 
+### JSON import for a CSV workflow
+
+When login or session reports `capabilities.json_to_csv: true`, the browser may send the original `.json` file to
+`POST /api/v1/uploads` with the usual multipart fields. The upload service converts the input to UTF-8 CSV before
+publication. The editor, operation catalog, forecasts, executors and export all use the existing CSV contract.
+The source and CSV must each fit in 10 MiB. Send the original name and bytes again on a retry.
+
+- Use a nonempty array of flat objects with the same set of unique, nonempty field names. The first object sets
+  column order, including numeric names. Rows keep their input order. Values may be strings, finite numbers or
+  booleans. Numbers retain their JSON spelling until a CSV operation applies its own numeric rules.
+- Use UTF-8 with an optional leading BOM. Malformed JSON, nested values, nulls, duplicate fields, mismatched
+  schemas, NUL and unpaired surrogates return `422 INVALID_JSON`. Oversized files return `413 UPLOAD_TOO_LARGE`.
+  The operation contract still checks required columns and numeric values during execution.
+- The stored file uses comma-separated fields, doubled embedded quotes and LF record endings. For example,
+  `[{"item":"A","price":5},{"price":15,"item":"B"}]` produces a header `item,price` and rows `A,5` and `B,15`.
+  Metadata for `prices.json` reports `prices.json.csv`, media kind CSV and the **converted** byte count. Long names
+  are shortened to fit 255 characters. Downloading the input returns that CSV. The raw JSON is discarded.
+- The private request digest binds the source filename and bytes to the owner's key, even when two JSON inputs
+  convert to identical CSV. The stored CSV checksum continues to identify the actual bytes for validation and forecasts.
+  Roll out the Uploads migration and service before enabling this capability in Auth and updating the browser client.
+
+### Endpoints
+
 | Route                                          | Behavior                                                                                                                                                    |
 | ---------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `POST /api/v1/uploads`                         | Accepts multipart `file` and UUID `upload_request_key`. Returns 201 with confirmed CSV or image metadata after validating and storing the bytes.            |
@@ -282,7 +305,7 @@ Retry with the original request key after an uncertain response.
 
 Browser requests carry the Auth session cookie. Upload POSTs also require the configured `Origin`. An accepted file has
 valid UTF-8 CSV or static JPEG/PNG content and is at most 10 MiB. A malformed or unfinished transfer creates no available upload.
-Reusing a key with identical bytes and filename returns the original upload if its stored bytes still match the
+Reusing a key with identical bytes and filename returns the unexpired upload if its stored bytes still match the
 recorded checksum. A changed request returns HTTP 409. Missing or corrupted bytes return HTTP 404. The internal
 routes use `Authorization: Bearer <UPLOADS_INTERNAL_TOKEN>`. The calling service supplies the owner and attempt IDs
 from its own attempt record. For public downloads, Uploads derives the owner from the session cookie and verifies
@@ -292,12 +315,45 @@ PostgreSQL stores the checksum, size, owner, and request or attempt binding. The
 If metadata publication has an uncertain outcome, the service preserves the written object so retries can recover a
 committed upload. Keep the directory alongside the Uploads database when backing up or moving a local environment.
 
+### File retention
+
+Each input, intermediate and final file has its own exclusive UTC deadline. PostgreSQL assigns
+`expires_at = created_at + 720 hours` on publication, including converted JSON files. A read, retry, new run
+or request-key recovery never extends the original deadline. Show it before expiry. At or after that instant,
+Uploads returns `410 UPLOAD_EXPIRED` to the owner for file access, including download and request recovery.
+Other owners still receive 404. Executors cannot read the file. A new forecast or run using the expired input
+returns `404 RESOURCE_UNAVAILABLE`. Retrying an accepted run with its original key still recovers its ID.
+
+Runs shows `state=EXPIRED`, `availability.can_download=false` and `reason=UPLOAD_EXPIRED` when reading
+snapshots, node details and replayed events. An already open client must recheck the timestamp even if no
+new run revision arrives. Close any preview, hide file actions and ask for a new input before another launch.
+The run outcome, graph, execution decisions, history and measurements remain available.
+
+Uploads migration 1796515200018 backfills missing dates from each row's creation instant, preserving explicit
+dates. Runs derives the same deadline for legacy snapshots with a null date at read time. Old records and
+event payloads are not rewritten in Runs. The Uploads storage state may remain COMPLETE after access ends.
+This policy does not erase stored bytes, backups or copies already downloaded.
+
+#### Server clock for file deadlines
+
+Uploads and Runs return `X-Server-Time-Ms` (Unix milliseconds, UTC) on browser API responses including
+downloads and errors such as 410. CORS exposes the header to the configured origin. The service samples
+its clock after handling the request, so the time spent uploading a file does not affect the sample.
+SSE events do not carry clock samples. Use a fresh GET when opening or resuming an event stream.
+
+Record the server time and `performance.now()` when response headers arrive. Compute the remaining
+time as `Math.max(0, Date.parse(expires_at) - serverTimeMs - (performance.now() - receivedAt))`.
+This avoids device clock skew and can lag by the response transit time. Refresh the sample after sleep
+or tab restoration, discard stale replies and recheck availability at the boundary. An explicit EXPIRED
+state or `410 UPLOAD_EXPIRED` takes precedence. If the header is missing, use a fresh server availability
+check before disabling access.
+
 ### Result previews (BE-14.7)
 
 Use the existing session and `GET /api/v1/uploads/:id/download` on demand. A successful response is HTTP 200 with
 the **entire file** as an attachment, `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`. The API has
 no byte-range or row-limit contract. Check the run's upload metadata **before** fetching. Require `state=COMPLETE`,
-`availability.can_download=true` and a future or null `expires_at` for both actions.
+`availability.can_download=true` and a future `expires_at` for both actions on this version.
 
 | Media | Client preview limits (inclusive)                         | Response type               |
 | ----- | --------------------------------------------------------- | --------------------------- |

@@ -24,6 +24,7 @@ import operationTypes from '../apps/runs/src/domain/run/contracts/operation.type
 import runSnapshots from '../apps/runs/src/domain/run/contracts/run-snapshot.schema.js';
 import runStatus from '../apps/runs/src/domain/run/contracts/run-status.types.js';
 import sourceSnapshots from '../apps/runs/src/domain/run/contracts/source-snapshots.js';
+import uploadView from '../apps/runs/src/domain/run/helpers/map-upload-snapshot-to-upload-rto.helper.js';
 import runMeasurementsRepository from '../apps/runs/src/domain/run/repositories/run-measurements.repository.js';
 import runsRepository from '../apps/runs/src/domain/run/repositories/runs.repository.js';
 import runExecution from '../apps/runs/src/domain/run/services/run-execution.service.js';
@@ -338,7 +339,7 @@ await test(
     await workflowsHttp.listen(0, '127.0.0.1');
     const WORKFLOWS_ORIGIN = await workflowsHttp.getUrl();
 
-    const uploads = await provision(uploadsDatabase.uploadsDataSource, 2);
+    const uploads = await provision(uploadsDatabase.uploadsDataSource, 4);
     const uploadsHttp = await uploadsApp.createUploadsApp({
       ...uploads.config,
       AUTH_ORIGIN,
@@ -942,6 +943,84 @@ await test(
       assert.equal(reset.value.name, 'resync');
       assert.equal(reset.value.snapshot.revision, success.revision);
       await resync.return(undefined);
+    });
+
+    await t.test('legacy snapshots show the original 720-hour deadline without editing stored metadata', () => {
+      const { mapUploadSnapshotToUploadRTO: view } = uploadView;
+      const legacy = uploadSnapshot.parse({
+        ...success.input,
+        created_at: '2026-03-01T12:34:56.789Z',
+        expires_at: null,
+      });
+      const deadline = '2026-03-31T12:34:56.789Z';
+      const instant = Date.parse(deadline);
+      assert.equal(view(legacy, instant - 1).expires_at, deadline);
+      assert.equal(view(legacy, instant - 1).state, 'COMPLETE');
+      assert.equal(view(legacy, instant).expires_at, deadline);
+      assert.equal(view(legacy, instant).state, 'EXPIRED');
+      assert.equal(view(legacy, instant + 1).availability.can_download, false);
+      assert.equal(legacy.expires_at, null);
+      const explicit = { ...legacy, expires_at: '2026-04-01T12:34:56.789Z' };
+      assert.equal(view(explicit, instant).state, 'COMPLETE');
+      assert.equal(view(explicit, instant).expires_at, explicit.expires_at);
+    });
+
+    await t.test('each file expires independently at its own deadline without changing the run', async (check) => {
+      const outputs = [...success.intermediate_files, ...success.results].map((item) => item.upload);
+      assert.equal(outputs.length, 4);
+      const deadlines = [success.input, ...outputs].map((file) => {
+        assert.ok(file.expires_at);
+        const deadline = Date.parse(file.expires_at);
+        assert.equal(deadline - Date.parse(file.created_at), 2_592_000_000);
+        return deadline;
+      });
+      const inputDeadline = deadlines[0];
+      assert.ok(inputDeadline !== undefined);
+      assert.ok(deadlines.slice(1).every((time) => time > inputDeadline));
+      let now = inputDeadline - 1;
+      // Move only this test process' file clock. Keep all stored timestamps and the host clock intact.
+      check.mock.method(Date, 'now', () => now);
+      const before = await fetch(downloadPath(inputId), { headers });
+      assert.equal(before.status, 200);
+      assert.equal(before.headers.get('x-server-time-ms'), String(now));
+      await before.arrayBuffer();
+      now = inputDeadline;
+      const readRun = async () => {
+        const response = await read('runs/' + first.run_id);
+        assert.equal(response.headers.get('x-server-time-ms'), String(now));
+        assert.match(response.headers.get('access-control-expose-headers') ?? '', /\bx-server-time-ms\b/i);
+        return json(response, 200, snapshot);
+      };
+      const partial = await readRun();
+      assert.equal(partial.input.state, 'EXPIRED');
+      assert.deepEqual(partial.results, success.results);
+      assert.deepEqual(partial.intermediate_files, success.intermediate_files);
+      assert.equal(
+        (await json(await fetch(downloadPath(inputId), { headers }), 410, safeError)).error.code,
+        'UPLOAD_EXPIRED',
+      );
+      assert.equal(
+        (await json(await preview(version.version.id, inputId), 404, safeError)).error.code,
+        'RESOURCE_UNAVAILABLE',
+      );
+      const rejected = await submit({ ...original, request_key: randomUUID() });
+      assert.equal((await json(rejected, 404, safeError)).error.code, 'RESOURCE_UNAVAILABLE');
+      assert.equal((await json(await submit(original), 200, acceptedRun)).run_id, first.run_id);
+      now = Math.max(...deadlines);
+      const after = await readRun();
+      for (const { upload } of [...after.intermediate_files, ...after.results]) {
+        assert.equal(upload.state, 'EXPIRED');
+        assert.equal(upload.availability.can_download, false);
+        assert.equal(
+          (await json(await fetch(downloadPath(upload.id), { headers }), 410, safeError)).error.code,
+          'UPLOAD_EXPIRED',
+        );
+      }
+      assert.deepEqual(after.run, success.run);
+      assert.deepEqual(after.workflow, success.workflow);
+      assert.deepEqual(after.nodes, success.nodes);
+      assert.deepEqual(after.measurements, success.measurements);
+      assert.equal(after.revision, success.revision);
     });
 
     await t.test('expired files are unavailable in snapshots, replayed events and attempt details', async () => {

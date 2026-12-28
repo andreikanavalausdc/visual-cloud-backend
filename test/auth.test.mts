@@ -447,6 +447,7 @@ await test('BE-03 Users and Auth over HTTP with isolated PostgreSQL databases', 
         capabilities: z.object({
           registration: z.boolean(),
           workflow_management: z.literal(true),
+          json_to_csv: z.literal(true),
           cancellation: z.literal(false),
         }),
       })
