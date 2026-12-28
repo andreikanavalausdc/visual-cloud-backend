@@ -230,7 +230,7 @@ export class WorkflowsController {
   @ApiOperation({
     summary: 'Create a workflow from a graph or copy one published version',
     description:
-      'Supply exactly one of graph or source_version_id. Retry the same intent with the same request_key. For copies, node_id_map maps source node UUIDs to fresh node UUIDs.',
+      'Supply exactly one of graph or source_version_id. Copy an owned published version, even from an archived workflow. The source stays unchanged. Retry the same intent with the same request_key. For copies, node_id_map maps source node UUIDs to fresh node UUIDs.',
   })
   @ApiBody({ schema: createWorkflowOpenApiSchema })
   @ApiCreatedResponse({ schema: savedWorkflowOpenApiSchema, description: 'Version 1 of the new workflow' })

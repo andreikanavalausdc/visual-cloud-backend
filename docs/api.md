@@ -232,12 +232,15 @@ with a separate cursor. The filter defaults to false. Combining both `archived_o
 or using a value other than `true` or `false` returns 400.
 
 The owner can still read archived workflow details, published versions, save receipts and past runs. Archiving
-does not cancel accepted runs or requests that already read the active workflow. New rename, pin, version, copy, forecast and run requests for an archived source
+does not cancel accepted runs or requests that already read the active workflow. New rename, pin, version, forecast and run requests for an archived source
 return 404 until restoration. A retry of an already accepted save or run with the same intent remains recoverable.
 
 ### Copying an exact version
 
 Send a new UUID `request_key`, the desired name and one published version UUID to `POST /api/v1/workflows`.
+The owner may copy an active or archived workflow. Copying an archived source leaves its archive timestamp,
+versions and history unchanged. The new workflow is active immediately. A foreign, unknown or unpublished
+source version returns `404 RESOURCE_UNAVAILABLE`.
 
 ```json
 {

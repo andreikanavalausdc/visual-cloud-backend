@@ -342,10 +342,10 @@ export class WorkflowSaveRepository {
   }
 
   async copySource(params: OwnerResourceParams): Promise<GraphInput | null> {
-    // Keep the source active until commit. A published version and its graph are immutable.
+    // A copy reads an immutable published graph without restoring or editing its source.
     const rows: unknown = await this.manager.query(
       `SELECT v.id FROM app.workflow_versions v JOIN app.workflows w ON w.id = v.workflow_id
-       WHERE v.id = $1 AND w.owner_id = $2 AND w.archived_at IS NULL AND v.published_at IS NOT NULL
+       WHERE v.id = $1 AND w.owner_id = $2 AND v.published_at IS NOT NULL
        FOR SHARE OF w`,
       [params.id, params.ownerId],
     );
