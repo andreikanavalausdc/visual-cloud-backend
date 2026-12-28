@@ -8,7 +8,18 @@ import { NestFactory } from '@nestjs/core';
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import type { Request, Response } from 'express';
 import { json } from 'express';
+import { tap } from 'rxjs';
 import { ZodError } from 'zod';
+
+const serverTimeHeader = 'X-Server-Time-Ms';
+
+// Sample after the handler (including multipart upload), using the clock that enforces file access.
+// Streaming controllers may already have sent their response headers.
+function stampServerTime(response: Response): void {
+  if (!response.headersSent && response.req.path.startsWith('/api/')) {
+    response.setHeader(serverTimeHeader, String(Date.now()));
+  }
+}
 
 export const publicErrors = {
   INVALID_REQUEST: { status: 400, message: 'Invalid request' },
@@ -95,6 +106,7 @@ class SafeHttpErrors implements ExceptionFilter {
     const code = error instanceof RequestError ? error.code : (codesByStatus[status] ?? 'INTERNAL_ERROR');
     const details = publicErrors[code];
     const requestDetails = error instanceof RequestError ? error.details : undefined;
+    stampServerTime(response);
     response
       .set('Cache-Control', 'no-store')
       .status(details.status)
@@ -123,7 +135,18 @@ export async function createHttpApp(
   });
   app.disable('x-powered-by');
   if (browserOrigin !== undefined) {
-    app.enableCors({ origin: browserOrigin, credentials: true, methods: ['GET', 'POST'] });
+    app.enableCors({
+      origin: browserOrigin,
+      credentials: true,
+      methods: ['GET', 'POST'],
+      exposedHeaders: [serverTimeHeader],
+    });
+    app.useGlobalInterceptors({
+      intercept(context, next) {
+        const response = context.switchToHttp().getResponse<Response>();
+        return next.handle().pipe(tap(() => stampServerTime(response)));
+      },
+    });
   }
   app.use(json({ limit: bodyLimit }));
   app.useGlobalFilters(new SafeHttpErrors());

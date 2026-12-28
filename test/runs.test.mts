@@ -982,9 +982,15 @@ await test(
       check.mock.method(Date, 'now', () => now);
       const before = await fetch(downloadPath(inputId), { headers });
       assert.equal(before.status, 200);
+      assert.equal(before.headers.get('x-server-time-ms'), String(now));
       await before.arrayBuffer();
       now = inputDeadline;
-      const readRun = () => read('runs/' + first.run_id).then((r) => json(r, 200, snapshot));
+      const readRun = async () => {
+        const response = await read('runs/' + first.run_id);
+        assert.equal(response.headers.get('x-server-time-ms'), String(now));
+        assert.match(response.headers.get('access-control-expose-headers') ?? '', /\bx-server-time-ms\b/i);
+        return json(response, 200, snapshot);
+      };
       const partial = await readRun();
       assert.equal(partial.input.state, 'EXPIRED');
       assert.deepEqual(partial.results, success.results);

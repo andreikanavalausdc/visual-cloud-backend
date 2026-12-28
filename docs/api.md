@@ -334,6 +334,20 @@ dates. Runs derives the same deadline for legacy snapshots with a null date at r
 event payloads are not rewritten in Runs. The Uploads storage state may remain COMPLETE after access ends.
 This policy does not erase stored bytes, backups or copies already downloaded.
 
+#### Server clock for file deadlines
+
+Uploads and Runs return `X-Server-Time-Ms` (Unix milliseconds, UTC) on browser API responses including
+downloads and errors such as 410. CORS exposes the header to the configured origin. The service samples
+its clock after handling the request, so the time spent uploading a file does not affect the sample.
+SSE events do not carry clock samples. Use a fresh GET when opening or resuming an event stream.
+
+Record the server time and `performance.now()` when response headers arrive. Compute the remaining
+time as `Math.max(0, Date.parse(expires_at) - serverTimeMs - (performance.now() - receivedAt))`.
+This avoids device clock skew and can lag by the response transit time. Refresh the sample after sleep
+or tab restoration, discard stale replies and recheck availability at the boundary. An explicit EXPIRED
+state or `410 UPLOAD_EXPIRED` takes precedence. If the header is missing, use a fresh server availability
+check before disabling access.
+
 ### Result previews (BE-14.7)
 
 Use the existing session and `GET /api/v1/uploads/:id/download` on demand. A successful response is HTTP 200 with

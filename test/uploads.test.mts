@@ -323,13 +323,21 @@ await test('BE-05 Uploads over HTTP, PostgreSQL and a private file directory', a
 
   await t.test('NFR08 denies access at the exact expiry instant without removing stored bytes', async (context) => {
     const key = randomUUID();
-    const file = await readUpload(await send(key), 201);
+    const started = Date.now();
+    const created = await send(key);
+    const serverTime = Number(created.headers.get('x-server-time-ms'));
+    assert.ok(serverTime >= started && serverTime <= Date.now());
+    assert.equal(created.headers.get('access-control-allow-origin'), appOrigin);
+    assert.match(created.headers.get('access-control-expose-headers') ?? '', /\bx-server-time-ms\b/i);
+    const file = await readUpload(created, 201);
     const url = origin + publicPath + '/' + file.id;
     const expiry = Date.parse(file.expires_at);
     // Only the application clock is stubbed. PostgreSQL and the operating system keep their own clocks.
     let instant = expiry - 1;
     context.mock.method(Date, 'now', () => instant);
-    assert.deepEqual(await readUpload(await lookup(key), 200), file);
+    const before = await lookup(key);
+    assert.equal(before.headers.get('x-server-time-ms'), String(instant));
+    assert.deepEqual(await readUpload(before, 200), file);
     assert.deepEqual(await readUpload(await send(key), 201), file);
     await assertAttachment(
       await fetch(url + '/download', { headers: ownerHeaders }),
@@ -338,7 +346,10 @@ await test('BE-05 Uploads over HTTP, PostgreSQL and a private file directory', a
       Buffer.from(content),
     );
     instant = expiry;
-    await assertError(await lookup(key), 410, 'UPLOAD_EXPIRED');
+    const expired = await lookup(key);
+    assert.equal(expired.headers.get('x-server-time-ms'), String(expiry));
+    assert.match(expired.headers.get('access-control-expose-headers') ?? '', /\bx-server-time-ms\b/i);
+    await assertError(expired, 410, 'UPLOAD_EXPIRED');
     await assertError(await lookup(key, otherCookie), 404, 'RESOURCE_UNAVAILABLE');
     await assertError(await send(key), 410, 'UPLOAD_EXPIRED');
     for (const path of [url, url + '/download']) {
