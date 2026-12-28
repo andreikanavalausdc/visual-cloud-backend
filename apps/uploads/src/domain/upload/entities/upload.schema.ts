@@ -11,6 +11,7 @@ export interface Upload {
   height: number | null;
   sizeBytes: number;
   sha256: string;
+  jsonRequestSha256: string | null;
   state: 'COMPLETE' | 'EXPIRED' | 'DELETED';
   createdAt: Date;
   expiresAt: Date | null;
@@ -32,6 +33,7 @@ export const uploadSchema = new EntitySchema<Upload>({
     height: { type: 'integer', nullable: true },
     sizeBytes: { name: 'size_bytes', type: 'integer' },
     sha256: { type: 'text' },
+    jsonRequestSha256: { name: 'json_request_sha256', type: 'text', nullable: true },
     state: { type: 'text' },
     createdAt: { name: 'created_at', type: 'timestamptz', default: () => 'clock_timestamp()' },
     expiresAt: { name: 'expires_at', type: 'timestamptz', nullable: true },

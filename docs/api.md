@@ -271,6 +271,29 @@ Retry with the original request key after an uncertain response.
 
 ## Uploads API
 
+### JSON import for a CSV workflow
+
+When login or session reports `capabilities.json_to_csv: true`, the browser may send the original `.json` file to
+`POST /api/v1/uploads` with the usual multipart fields. The upload service converts the input to UTF-8 CSV before
+publication. The editor, operation catalog, forecasts, executors and export all use the existing CSV contract.
+The source and CSV must each fit in 10 MiB. Send the original name and bytes again on a retry.
+
+- Use a nonempty array of flat objects with the same set of unique, nonempty field names. The first object sets
+  column order, including numeric names. Rows keep their input order. Values may be strings, finite numbers or
+  booleans. Numbers retain their JSON spelling until a CSV operation applies its own numeric rules.
+- Use UTF-8 with an optional leading BOM. Malformed JSON, nested values, nulls, duplicate fields, mismatched
+  schemas, NUL and unpaired surrogates return `422 INVALID_JSON`. Oversized files return `413 UPLOAD_TOO_LARGE`.
+  The operation contract still checks required columns and numeric values during execution.
+- The stored file uses comma-separated fields, doubled embedded quotes and LF record endings. For example,
+  `[{"item":"A","price":5},{"price":15,"item":"B"}]` produces a header `item,price` and rows `A,5` and `B,15`.
+  Metadata for `prices.json` reports `prices.json.csv`, media kind CSV and the **converted** byte count. Long names
+  are shortened to fit 255 characters. Downloading the input returns that CSV. The raw JSON is discarded.
+- The private request digest binds the source filename and bytes to the owner's key, even when two JSON inputs
+  convert to identical CSV. The stored CSV checksum continues to identify the actual bytes for validation and forecasts.
+  Roll out the Uploads migration and service before enabling this capability in Auth and updating the browser client.
+
+### Endpoints
+
 | Route                                          | Behavior                                                                                                                                                    |
 | ---------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `POST /api/v1/uploads`                         | Accepts multipart `file` and UUID `upload_request_key`. Returns 201 with confirmed CSV or image metadata after validating and storing the bytes.            |

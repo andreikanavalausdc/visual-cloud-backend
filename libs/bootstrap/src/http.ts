@@ -30,7 +30,12 @@ export const publicErrors = {
   UPLOAD_EXPIRED: { status: 410, message: 'Upload has expired' },
   UPLOAD_DELETED: { status: 410, message: 'Upload has been deleted' },
   UPLOAD_TOO_LARGE: { status: 413, message: 'Upload exceeds 10 MiB' },
-  UNSUPPORTED_FILE_TYPE: { status: 415, message: 'Choose a CSV, JPEG or PNG file' },
+  UNSUPPORTED_FILE_TYPE: { status: 415, message: 'Choose a CSV, JSON, JPEG or PNG file' },
+  INVALID_JSON: {
+    status: 422,
+    message:
+      'Use a non-empty UTF-8 JSON array of flat objects with identical unique fields and string, number or boolean values.',
+  },
   IMAGE_INVALID: { status: 422, message: 'Image content is invalid' },
   IMAGE_PIXEL_LIMIT_EXCEEDED: { status: 422, message: 'Image exceeds 20,000,000 pixels' },
   IMAGE_ANIMATION_UNSUPPORTED: { status: 422, message: 'Animated images are not supported' },

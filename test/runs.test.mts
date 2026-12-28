@@ -338,7 +338,7 @@ await test(
     await workflowsHttp.listen(0, '127.0.0.1');
     const WORKFLOWS_ORIGIN = await workflowsHttp.getUrl();
 
-    const uploads = await provision(uploadsDatabase.uploadsDataSource, 2);
+    const uploads = await provision(uploadsDatabase.uploadsDataSource, 3);
     const uploadsHttp = await uploadsApp.createUploadsApp({
       ...uploads.config,
       AUTH_ORIGIN,

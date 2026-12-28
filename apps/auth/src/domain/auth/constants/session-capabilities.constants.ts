@@ -4,6 +4,7 @@ export const sessionFeatureFlags = {
   registration: false,
   profile_editing: true,
   workflow_management: true,
+  json_to_csv: true,
   history: false,
   detailed_measurements: false,
   cancellation: false,

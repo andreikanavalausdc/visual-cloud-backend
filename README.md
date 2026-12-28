@@ -3,6 +3,9 @@
 NestJS services for publishing CSV and image workflows, registering files, and executing versioned graphs. Runs provides
 runtime forecasts, local and AWS attempt delivery, live snapshots over SSE, and execution measurements.
 
+CSV workflows also accept [JSON imports](docs/api.md#json-import-for-a-csv-workflow). Apply the Uploads migration
+1796515200017 before upgrading Uploads, then update Auth and the connected frontend. JSON is converted to CSV on upload.
+
 BE-12 adds static JPEG and PNG processing with sharp. Install optional native dependencies on the target platform. Apply the new Workflows, Uploads and Runs migrations before enabling image jobs. Upgrade executors together with the services. See [HTTP contracts](docs/api.md) and the [image study](docs/image-research.md).
 
 ## Services

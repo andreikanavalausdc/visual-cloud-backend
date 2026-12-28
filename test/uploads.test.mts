@@ -102,7 +102,7 @@ await test('BE-05 Uploads over HTTP, PostgreSQL and a private file directory', a
   });
 
   await db.initialize();
-  assert.equal((await db.runMigrations()).length, 2);
+  assert.equal((await db.runMigrations()).length, 3);
   assert.equal((await db.runMigrations()).length, 0);
   const uploads = db.getRepository(uploadsEntity.uploadSchema);
   const appOrigin = 'http://127.0.0.1:3800';
@@ -266,6 +266,49 @@ await test('BE-05 Uploads over HTTP, PostgreSQL and a private file directory', a
 
     await writeFile(stored, content);
     assert.deepEqual(await readUpload(await send(key), 201), accepted);
+  });
+
+  await t.test('imports JSON once, verifies CSV bytes and keeps the original retry identity private', async () => {
+    const key = randomUUID();
+    const source = '[{"item":"a,b","price":11},{"price":8,"item":"C"}]';
+    const csv = Buffer.from('item,price\n"a,b",11\nC,8\n');
+    const responses = await Promise.all([send(key, source, 'prices.JSON'), send(key, source, 'prices.JSON')]);
+    const [first, second] = await Promise.all(responses.map((response) => readUpload(response, 201)));
+    assert.ok(first);
+    assert.deepEqual(first, second);
+    assert.equal(first.original_name, 'prices.json.csv');
+    assert.equal(first.size_bytes, csv.length);
+    const recovered = await lookup(key);
+    assert.doesNotMatch(await recovered.clone().text(), /sha256|jsonRequest|storage_key/);
+    assert.deepEqual(await readUpload(recovered, 200), first);
+    const url = origin + publicPath + '/' + first.id + '/download';
+    await assertAttachment(
+      await fetch(url, { headers: ownerHeaders }),
+      first.original_name,
+      'text/csv; charset=utf-8',
+      csv,
+    );
+    await assertError(await fetch(url, { headers: { Cookie: otherCookie } }), 404, 'RESOURCE_UNAVAILABLE');
+    await assertError(await lookup(key, otherCookie), 404, 'RESOURCE_UNAVAILABLE');
+    await assertError(await send(key, source + ' ', 'prices.JSON'), 409, 'REQUEST_KEY_CONFLICT');
+    await assertError(await send(key, source, 'prices.json'), 409, 'REQUEST_KEY_CONFLICT');
+    await assertError(await send(key, csv.toString(), first.original_name), 409, 'REQUEST_KEY_CONFLICT');
+    const row = await uploads.findOneByOrFail({ id: first.id });
+    assert.equal(row.sha256, createHash('sha256').update(csv).digest('hex'));
+    assert.ok(row.jsonRequestSha256);
+  });
+
+  await t.test('rejects malformed, nested and oversized JSON with no usable upload', async () => {
+    const key = randomUUID();
+    for (const body of ['[', '[]', '[{"x":1},{"y":2}]', '[{"x":null}]', '[{"x":[1]}]', '[{"x":1,"x":2}]']) {
+      await assertError(await send(key, body, 'test.json'), 422, 'INVALID_JSON');
+    }
+    await assertError(await send(key, new Uint8Array([0xc3, 0x28]), 'test.json'), 422, 'INVALID_JSON');
+    const limit = '[{"x":1}]'.padEnd(uploadTypes.maxUploadBytes);
+    await assertError(await send(key, limit + ' ', 'test.json'), 413, 'UPLOAD_TOO_LARGE');
+    await assertError(await lookup(key), 404, 'RESOURCE_UNAVAILABLE');
+    const accepted = await readUpload(await send(key, limit, 'test.json'), 201);
+    assert.equal(accepted.size_bytes, 4);
   });
 
   await t.test('checks expiry and deletion at download time without revealing the file to another owner', async () => {
