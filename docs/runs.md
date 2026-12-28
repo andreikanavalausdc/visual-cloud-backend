@@ -19,6 +19,7 @@ Workflows accepts a JSON request up to 256 KiB. The local adapter allows 257 KiB
 | `POST /api/v1/workflow-versions/:id/forecasts`                  | Accepts `{input_upload_id}` and returns three time and cost estimates with evidence levels and launch availability.                                                                                                                          |
 | `POST /api/v1/runs`                                             | Accepts `{workflow_version_id, input_upload_id, priority, request_key, forecast_id}`. Returns `201` for a new run, `200` for an identical replay, or `409 REQUEST_KEY_CONFLICT` if the request key is reused with changed launch parameters. |
 | `GET /api/v1/workflow-versions/:id/runs/by-request/:requestKey` | Restores an accepted run by request key within the session owner's workflow version.                                                                                                                                                         |
+| `GET /api/v1/runs?workflow_id=:workflowId&cursor=:cursor`       | Lists runs for all versions of an owned workflow. Omit the cursor on the first request.                                                                                                                                                      |
 | `GET /api/v1/runs/:id`                                          | Returns a consistent snapshot with its revision, the saved graph, block statuses, and registered file references.                                                                                                                            |
 | `POST /api/v1/runs/:id/cancel`                                  | Requests cancellation of an eligible run. Returns `202` while active and a `200` snapshot once terminal.                                                                                                                                     |
 | `GET /api/v1/runs/:id/events`                                   | Streams full versioned snapshots to the current session owner using Server-Sent Events.                                                                                                                                                      |
@@ -28,6 +29,77 @@ All public POST routes require a session cookie and matching `Origin`. A forecas
 published workflow version, input upload, and active selection profile. A new run with an expired or mismatched forecast
 returns `409 FORECAST_STALE`. An accepted request remains replayable after expiry. Earlier local clients can still omit
 `forecast_id` or send `"local"`. Those requests select runtimes under the active profile.
+
+### Workflow run history
+
+Call `GET /api/v1/runs?workflow_id=<workflow UUID>` with the session cookie. Use the workflow ID from
+the library, not the ID of an individual version. Runs checks ownership with Workflows and reads only this
+owner's runs across all versions. Archived workflows remain readable. Expired files do not affect the list.
+An owned workflow with no runs, including a new copy, returns `200 {"items":[],"next_cursor":null}`.
+
+Each page holds up to 50 runs ordered by `accepted_at DESC, run_id DESC`. Pass the returned `next_cursor`
+unchanged as `&cursor=<UUID>` with the same workflow ID. A null cursor ends the list. The server resolves
+the last run's exact acceptance time, including microseconds. Do not construct a cursor from timestamps.
+Refresh from the first page for newer entries or changed statuses.
+
+Example response for a two-step workflow with one failed run
+
+```json
+{
+  "items": [
+    {
+      "run_id": "02bd3f45-0ce3-405c-a35d-b29f98dfdc15",
+      "workflow_version_id": "ba77cd16-d30a-40b5-a970-9b895a3b19f2",
+      "workflow_version": 2,
+      "priority": "BALANCED",
+      "status": "FAILED",
+      "accepted_at": "2026-12-28T15:00:00.010Z",
+      "started_at": "2026-12-28T15:00:00.100Z",
+      "finished_at": "2026-12-28T15:00:00.300Z",
+      "steps": [
+        {
+          "node_id": "c7188bba-dfac-4b6a-9c42-94836a20f71e",
+          "operation": "validate",
+          "status": "FAILED",
+          "selected_environment": "WORKER"
+        },
+        {
+          "node_id": "51ec27fc-9467-47a2-aaa4-782848623c2b",
+          "operation": "export",
+          "status": "SKIPPED",
+          "selected_environment": null
+        }
+      ],
+      "failure": {
+        "node_id": "c7188bba-dfac-4b6a-9c42-94836a20f71e",
+        "operation": "validate",
+        "category": "INPUT",
+        "code": "INPUT_COLUMN_MISSING",
+        "safe_message": "Required column is missing"
+      }
+    }
+  ],
+  "next_cursor": null
+}
+```
+
+All times use UTC. Start and finish times can be null. The status is `ACCEPTED`, `RUNNING`, `SUCCEEDED`,
+`FAILED` or `CANCELLED`. Steps follow execution order. Each reports the selected environment
+(`WORKER`, `LAMBDA`, `FARGATE` or null if unavailable). Selection may precede dispatch or cancellation.
+Only failed runs include a non-null `failure`. Its category is `INPUT`, `OUTPUT`, `SELECTION`, `EXECUTOR`
+or `UNKNOWN`. Older records can lack the failed node and operation. Unknown errors become `RUN_FAILED`.
+The list omits file data, graph parameters, request keys and upstream messages. Open `GET /api/v1/runs/:id`
+for details and use the current availability of each file.
+
+| Response                 | Meaning                                                                          |
+| ------------------------ | -------------------------------------------------------------------------------- |
+| 400 INVALID_REQUEST      | Invalid or extra query fields, or a cursor outside the current owner's workflow. |
+| 401 AUTH_REQUIRED        | Sign in again.                                                                   |
+| 404 RESOURCE_UNAVAILABLE | This workflow is missing or belongs to another account.                          |
+| 503 SERVICE_UNAVAILABLE  | A required service is unavailable. Retry the same page.                          |
+
+Before rollout, run `npm run migrate:runs` to install the owner, workflow and ordering index
+`runs_owner_workflow_history_idx`. Migration 1796515200019 only adds this index.
 
 ### Run cancellation
 

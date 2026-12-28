@@ -10,7 +10,14 @@ import type { AwsAttemptClaim, ClaimAwsAttemptInput } from '../contracts/attempt
 import type { CreateRunInput, CreateRunSnapshot } from '../contracts/inputs/create-run.input';
 import type { RecordAttemptObservationInput } from '../contracts/inputs/run-measurement.input';
 import { operation as operationSchema } from '../contracts/operation.types';
-import type { RunEventsParams, RunParams, RunRequestParams, SessionCredentials } from '../contracts/params/run.params';
+import type {
+  RunEventsParams,
+  RunHistoryParams,
+  RunParams,
+  RunRequestParams,
+  SessionCredentials,
+} from '../contracts/params/run.params';
+import type { RunHistoryPage } from '../contracts/run-history.types';
 import type { RunNode, RunNodeParams } from '../contracts/run-node.types';
 import type { AcceptedRun, RunSnapshot } from '../contracts/run-snapshot.schema';
 import type { PublishedWorkflow } from '../contracts/source-snapshots';
@@ -131,6 +138,11 @@ export class RunsService {
     );
     matchRequest(result.run, input);
     return result;
+  }
+
+  async history(params: RunHistoryParams, session: SessionCredentials): Promise<RunHistoryPage> {
+    await this.workflows.readMetadata(params.workflowId, session);
+    return this.repository.history(params);
   }
 
   async getByRequest(params: RunRequestParams): Promise<AcceptedRun> {

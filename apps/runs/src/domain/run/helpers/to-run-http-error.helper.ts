@@ -2,6 +2,7 @@ import { RequestError } from '../../../../../../libs/bootstrap/src/http';
 import { SelectionError } from '../../selection/exceptions/selection.error';
 import {
   InputKindMismatchError,
+  InvalidRunCursorError,
   RunDependencyUnavailableError,
   RunRequestKeyConflictError,
   RunUnavailableError,
@@ -9,6 +10,7 @@ import {
 
 export function toRunHttpError(error: unknown): never {
   if (error instanceof InputKindMismatchError) throw new RequestError('INPUT_KIND_MISMATCH');
+  if (error instanceof InvalidRunCursorError) throw new RequestError('INVALID_REQUEST');
   if (error instanceof RunUnavailableError) {
     throw new RequestError('RESOURCE_UNAVAILABLE');
   }

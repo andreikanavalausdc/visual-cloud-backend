@@ -21,7 +21,7 @@ import type {
 } from '../contracts/inputs/run-measurement.input';
 import type { CsvDelimiter, Operation } from '../contracts/operation.types';
 import { operation } from '../contracts/operation.types';
-import type { RunEventsParams, RunParams, RunRequestParams } from '../contracts/params/run.params';
+import type { RunEventsParams, RunHistoryParams, RunParams, RunRequestParams } from '../contracts/params/run.params';
 import { runEventsBatchSize } from '../contracts/params/run.params';
 import { runMeasurements } from '../contracts/run-measurements.types';
 import type { RunNode, RunNodeParams } from '../contracts/run-node.types';
@@ -29,6 +29,7 @@ import { runNode } from '../contracts/run-node.types';
 import type { AcceptedRun, RunSnapshot } from '../contracts/run-snapshot.schema';
 import { acceptedRun, executionSnapshot, runSnapshot, storedRunSnapshot } from '../contracts/run-snapshot.schema';
 import { runPriority } from '../contracts/run-status.types';
+import { listRunHistory } from './list-run-history';
 import { RunMeasurementsRepository } from './run-measurements.repository';
 
 const acceptedColumns = `
@@ -52,6 +53,10 @@ export class RunsRepository {
     private readonly database: DataSource,
     private readonly measurements: RunMeasurementsRepository,
   ) {}
+
+  history(params: RunHistoryParams) {
+    return listRunHistory(this.database, params);
+  }
 
   findByRequest(params: RunRequestParams): Promise<AcceptedRun | null> {
     return this.lookupRequest(this.database.manager, params);

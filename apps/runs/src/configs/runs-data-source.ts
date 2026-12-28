@@ -11,6 +11,7 @@ import { AddRunMeasurements1796515200008 } from '../database/migrations/17965152
 import { PublishBackfilledRunMeasurements1796515200009 } from '../database/migrations/1796515200009-publish-backfilled-run-measurements';
 import { AddImageExecution1796515200012 } from '../database/migrations/1796515200012-add-image-execution';
 import { AddRunCancellation1796515200016 } from '../database/migrations/1796515200016-add-run-cancellation';
+import { IndexWorkflowRunHistory1796515200019 } from '../database/migrations/1796515200019-index-workflow-run-history';
 
 export function runsDataSource(settings: DatabaseEnvironment): DataSource {
   return new DataSource({
@@ -26,6 +27,7 @@ export function runsDataSource(settings: DatabaseEnvironment): DataSource {
       PublishBackfilledRunMeasurements1796515200009,
       AddImageExecution1796515200012,
       AddRunCancellation1796515200016,
+      IndexWorkflowRunHistory1796515200019,
     ],
     migrationsTableName: 'runs_migrations',
     synchronize: false,

@@ -49,8 +49,10 @@ import researchProtocol from '../tools/runs/research/study-protocol.js';
 import { verifyAwsCancellation } from './cancel-aws.cases.mjs';
 import { verifyImageStudy } from './image-research.cases.mjs';
 import { verifyImageRun } from './image-run.cases.mjs';
+import { assertResponse, readOpenApi, responseSchema } from './openapi-response.mjs';
 import { resizeCases } from './resize-cases.mjs';
 import { verifyRunCancellation } from './run-cancellation.cases.mjs';
+import { historyPage, verifyRunHistory } from './run-history.cases.mjs';
 import { stepFunctionsStub } from './step-functions-stub.mjs';
 
 const { uploadSnapshot } = sourceSnapshots;
@@ -413,7 +415,17 @@ await test(
     servers.push(forward);
     const LOCAL_EXECUTOR_ORIGIN = await listen(forward);
 
-    const runs = await provision(runsDatabase.runsDataSource, 9);
+    const runs = await provision(runsDatabase.runsDataSource, 10);
+    await t.test('US18 history index can be reverted and reapplied', async () => {
+      await runs.source.undoLastMigration();
+      assert.deepEqual(await runs.source.query("SELECT to_regclass('app.runs_owner_workflow_history_idx') AS idx"), [
+        { idx: null },
+      ]);
+      assert.deepEqual(
+        (await runs.source.runMigrations()).map((migration) => migration.name),
+        ['IndexWorkflowRunHistory1796515200019'],
+      );
+    });
     const decisions = new selectionRepository.SelectionRepository();
     const initialProfile = await runs.source.transaction((manager) => decisions.findActiveProfile(manager));
     assert.ok(initialProfile);
@@ -434,6 +446,7 @@ await test(
         AWS_STATE_MACHINE_ARN?: string;
         AWS_EXECUTOR_TOKEN?: string;
         UPLOADS_ORIGIN?: string;
+        WORKFLOWS_ORIGIN?: string;
       } = {},
     ) {
       const app = await runsApp.createRunsApp({ ...settings, ...overrides });
@@ -530,7 +543,7 @@ await test(
     }
     const inputId = await upload('item,price\nA,5\nB,15\nC,25\n');
     await t.test('BE-14.10 cancel delivery and recover run snapshots', async (cancelTests) => {
-      const instance = await provision(runsDatabase.runsDataSource, 9);
+      const instance = await provision(runsDatabase.runsDataSource, 10);
       const local = await verifyRunCancellation(cancelTests, {
         settings: { ...settings, ...instance.config },
         source: instance.source,
@@ -787,6 +800,12 @@ await test(
       return result.text();
     }
     const success = await completed(first.run_id);
+    const historyContract = responseSchema(await readOpenApi(http.origin), '/api/v1/runs', 'get', 200);
+    async function history(id = version.workflow.id) {
+      const page = await json(await read('runs?workflow_id=' + id), 200, historyPage);
+      assertResponse(historyContract, page);
+      return page;
+    }
     assert.equal(success.run.status, 'SUCCEEDED');
     assert.ok(success.run.started_at);
     assert.ok(success.revision > restartSnapshot.revision);
@@ -805,39 +824,61 @@ await test(
     assert.equal(new Set(dispatched).size, 4);
     assert.equal(await outputBytes(success), 'item,amount\nB,15\nC,25\n');
 
-    await t.test('BE-14.4 keeps run history and retries available but blocks new work while archived', async () => {
-      const url = WORKFLOWS_ORIGIN + '/api/v1/workflows/' + version.workflow.id;
-      async function change(action: string, body: object = {}) {
-        const response = await fetch(url + '/' + action, { method: 'POST', headers, body: JSON.stringify(body) });
-        await json(response, 200, z.object({}));
-      }
+    await t.test(
+      'BE-14.4 copying an archived workflow preserves its history and blocks new runs on the source',
+      async () => {
+        const url = WORKFLOWS_ORIGIN + '/api/v1/workflows/' + version.workflow.id;
+        async function change(action: string, body: object = {}) {
+          const response = await fetch(url + '/' + action, { method: 'POST', headers, body: JSON.stringify(body) });
+          await json(response, 200, z.object({}));
+        }
 
-      const currentForecast = await json(await preview(version.version.id, inputId), 201, forecastSet);
-      await change('rename', { name: 'Updated prices' });
-      await change('archive');
-      try {
-        await json(
-          await fetch(url, { headers }),
-          200,
-          z.object({ name: z.literal('Updated prices'), archived_at: z.iso.datetime() }),
-        );
-        const historical = await json(await read('runs/' + first.run_id), 200, snapshot);
-        assert.equal(historical.workflow.name, 'Prices');
-        assert.deepEqual(historical.workflow, success.workflow);
-        assert.deepEqual(historical.results, success.results);
-        assert.deepEqual(await json(await submit(original), 200, acceptedRun), first);
-        assert.equal(
-          (await json(await preview(newer.version.id, inputId), 404, safeError)).error.code,
-          'RESOURCE_UNAVAILABLE',
-        );
-        const launch = { ...original, request_key: randomUUID(), forecast_id: currentForecast.id };
-        assert.equal((await json(await submit(launch), 404, safeError)).error.code, 'RESOURCE_UNAVAILABLE');
-      } finally {
-        await change('restore');
-        await change('rename', { name: success.workflow.name });
-      }
-      await json(await preview(version.version.id, inputId), 201, forecastSet);
-    });
+        const currentForecast = await json(await preview(version.version.id, inputId), 201, forecastSet);
+        const beforeArchive = await history();
+        assert.ok(beforeArchive.items.some((item) => item.run_id === first.run_id));
+        await change('rename', { name: 'Updated prices' });
+        await change('archive');
+        try {
+          await json(
+            await fetch(url, { headers }),
+            200,
+            z.object({ name: z.literal('Updated prices'), archived_at: z.iso.datetime() }),
+          );
+          const duplicate = await json(
+            await fetch(WORKFLOWS_ORIGIN + '/api/v1/workflows', {
+              method: 'POST',
+              headers,
+              body: JSON.stringify({ request_key: randomUUID(), source_version_id: version.version.id, name: 'Copy' }),
+            }),
+            201,
+            published,
+          );
+          assert.notEqual(duplicate.workflow.id, version.workflow.id);
+          assert.equal(duplicate.version.version, 1);
+          assert.deepEqual(await history(), beforeArchive);
+          assert.deepEqual(await history(duplicate.workflow.id), { items: [], next_cursor: null });
+          assert.deepEqual(
+            await runs.source.query('SELECT id FROM app.runs WHERE workflow_version_id = $1', [duplicate.version.id]),
+            [],
+          );
+          const historical = await json(await read('runs/' + first.run_id), 200, snapshot);
+          assert.equal(historical.workflow.name, 'Prices');
+          assert.deepEqual(historical.workflow, success.workflow);
+          assert.deepEqual(historical.results, success.results);
+          assert.deepEqual(await json(await submit(original), 200, acceptedRun), first);
+          assert.equal(
+            (await json(await preview(newer.version.id, inputId), 404, safeError)).error.code,
+            'RESOURCE_UNAVAILABLE',
+          );
+          const launch = { ...original, request_key: randomUUID(), forecast_id: currentForecast.id };
+          assert.equal((await json(await submit(launch), 404, safeError)).error.code, 'RESOURCE_UNAVAILABLE');
+        } finally {
+          await change('restore');
+          await change('rename', { name: success.workflow.name });
+        }
+        await json(await preview(version.version.id, inputId), 201, forecastSet);
+      },
+    );
 
     await t.test(
       'adaptive CSV uses verified repeat uploads and recommends a priority at the final Worker time',
@@ -966,6 +1007,7 @@ await test(
     });
 
     await t.test('each file expires independently at its own deadline without changing the run', async (check) => {
+      const beforeExpiry = await history();
       const outputs = [...success.intermediate_files, ...success.results].map((item) => item.upload);
       assert.equal(outputs.length, 4);
       const deadlines = [success.input, ...outputs].map((file) => {
@@ -1021,6 +1063,7 @@ await test(
       assert.deepEqual(after.nodes, success.nodes);
       assert.deepEqual(after.measurements, success.measurements);
       assert.equal(after.revision, success.revision);
+      assert.deepEqual(await history(), beforeExpiry);
     });
 
     await t.test('expired files are unavailable in snapshots, replayed events and attempt details', async () => {
@@ -1344,6 +1387,10 @@ await test(
           assert.equal(result.run.status, 'FAILED');
           assert.equal(result.run.error_code, code);
           assert.equal(result.run.safe_error_message, message);
+          const entry = (await history()).items.find((item) => item.run_id === run.run_id);
+          assert.equal(entry?.failure?.category, 'EXECUTOR');
+          assert.equal(entry.failure.code, code);
+          assert.notEqual(entry.failure.safe_message, message);
           assert.deepEqual(
             result.nodes.map((item) => item.status),
             ['FAILED', 'SKIPPED', 'SKIPPED', 'SKIPPED'],
@@ -1415,6 +1462,69 @@ await test(
     await repository.retryAttempt(renewed);
     http = await startRuns();
     assert.equal(await outputBytes(await completed(saved.run.id)), 'item;price\nA;5\nB;15\nC;25\n');
+
+    await t.test(
+      'US18 history covers both versions, ordered steps, environments and safe failure details',
+      async () => {
+        const { items } = await history();
+        const second = items.find((item) => item.run_id === saved.run.id);
+        assert.equal(second?.workflow_version_id, newer.version.id);
+        assert.equal(second.workflow_version, 2);
+        const originalRun = items.find((item) => item.run_id === first.run_id);
+        assert.equal(originalRun?.workflow_version_id, version.version.id);
+        assert.equal(originalRun.workflow_version, 1);
+        assert.equal(originalRun.status, 'SUCCEEDED');
+        assert.equal(originalRun.priority, original.priority);
+        assert.equal(originalRun.started_at, success.run.started_at);
+        assert.equal(originalRun.finished_at, success.run.finished_at);
+        assert.equal(originalRun.failure, null);
+        assert.deepEqual(
+          originalRun.steps.map((step) => step.node_id),
+          success.nodes.map((node) => node.node_id),
+        );
+        assert.ok(originalRun.steps.every((step) => step.selected_environment === 'WORKER'));
+        const failed = items.find((item) => item.run_id === badInput.run_id);
+        assert.equal(failed?.status, 'FAILED');
+        assert.deepEqual(failed.failure, {
+          node_id: failure.nodes[0]?.node_id,
+          operation: 'validate',
+          category: 'INPUT',
+          code: 'INPUT_COLUMN_MISSING',
+          safe_message: 'Required column is missing',
+        });
+        assert.deepEqual(
+          failed.steps.map((step) => step.selected_environment),
+          ['WORKER', null, null, null],
+        );
+      },
+    );
+    await t.test('US18 history isolates owners and workflows and paginates through ties and concurrent inserts', () =>
+      verifyRunHistory({
+        read,
+        database: runs.source,
+        ownerId,
+        otherCookie,
+        workflowId: version.workflow.id,
+        versionId: version.version.id,
+        inputId,
+      }),
+    );
+
+    await t.test('US18 history fails closed when Workflows cannot verify ownership', async () => {
+      const outage = createServer((_, response) => response.writeHead(503).end('PRIVATE_UPSTREAM_DETAIL'));
+      servers.push(outage);
+      const isolated = await startRuns({ WORKFLOWS_ORIGIN: await listen(outage) });
+      try {
+        const response = await fetch(isolated.origin + '/api/v1/runs?workflow_id=' + version.workflow.id, { headers });
+        assert.equal(response.status, 503);
+        const body = await response.text();
+        assert.doesNotMatch(body, /PRIVATE_UPSTREAM_DETAIL|run_id/);
+        assert.equal(safeError.parse(JSON.parse(body)).error.code, 'SERVICE_UNAVAILABLE');
+      } finally {
+        await isolated.app.close();
+        apps.delete(isolated.app);
+      }
+    });
 
     await t.test('block decisions retain exact input, versioned candidates and replay identity', async () => {
       const validate = version.graph.nodes.find((item) => item.title === 'validate');
@@ -1803,6 +1913,12 @@ await test(
       assert.equal(dispatched.length, before + 1);
       const exportNode = growing.graph.nodes.find((item) => item.title === 'export');
       assert.ok(exportNode);
+      const entry = (await history(growing.workflow.id)).items.find((item) => item.run_id === run.run_id);
+      assert.equal(entry?.failure?.category, 'SELECTION');
+      assert.equal(entry.failure.code, 'NO_ELIGIBLE_RUNTIME');
+      assert.equal(entry.failure.node_id, exportNode.id);
+      assert.equal(entry.failure.operation, 'export');
+      assert.equal(entry.steps[1]?.selected_environment, null);
       const result = await json(await read('runs/' + run.run_id + '/nodes/' + exportNode.id), 200, nodeDetail);
       assert.equal(result.status, 'FAILED');
       assert.equal(result.status_reason, 'NO_ELIGIBLE_RUNTIME');
@@ -1982,6 +2098,11 @@ await test(
             assert.equal(await outputBytes(final), 'item,amount\nB,15\nC,25\n');
             assert.equal(stub.inputReads() - reads, 4);
             const dispatchedJobs = stub.starts.slice(startIndex);
+            const entry = (await history()).items.find((item) => item.run_id === run.run_id);
+            assert.deepEqual(
+              entry?.steps.map((step) => step.selected_environment),
+              dispatchedJobs.map((job) => job.environment),
+            );
             assert.deepEqual(
               dispatchedJobs.map((job) => job.environment),
               Array(4).fill(environment),
@@ -2585,7 +2706,7 @@ await test(
       });
       await beforeRepair.initialize();
       sources.push(beforeRepair);
-      assert.equal((await beforeRepair.runMigrations()).length, 6);
+      assert.equal((await beforeRepair.runMigrations()).length, 7);
       const beforeRepairRepository = new runsRepository.RunsRepository(
         beforeRepair,
         new runMeasurementsRepository.RunMeasurementsRepository(),
@@ -2617,6 +2738,20 @@ await test(
       try {
         await legacyApp.listen(0, '127.0.0.1');
         const origin = await legacyApp.getUrl();
+        const legacyPage = await json(
+          await fetch(origin + '/api/v1/runs?workflow_id=' + old.run.workflow.id, { headers }),
+          200,
+          historyPage,
+        );
+        assertResponse(historyContract, legacyPage);
+        assert.equal(legacyPage.items.length, 2);
+        const selected = stored.candidates.find((candidate) => candidate.id === stored.selectedCandidateId);
+        assert.ok(selected);
+        assert.equal(
+          legacyPage.items.find((item) => item.run_id === runId)?.steps[0]?.selected_environment,
+          selected.runtimeConfiguration.environment,
+        );
+        assert.deepEqual(legacyPage.items.find((item) => item.run_id === noHistoryRunId)?.steps, []);
         for (const [id, cursor, eventName] of [
           [runId, 3, 'run_snapshot'],
           [runId, 1, 'resync'],

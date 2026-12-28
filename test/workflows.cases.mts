@@ -686,8 +686,8 @@ export async function registerWorkflowCases(t: TestContext, settings: TestSettin
     );
   });
 
-  await t.test('BE-14.4 copies a selected published version once and isolates its graph', () =>
-    verifyWorkflowCopy({ read, save, saved, error, otherCookie, graph, origin }),
+  await t.test('BE-14.4 copies an owned published version once, including from the archive', () =>
+    verifyWorkflowCopy({ read, save, saved, error, otherCookie, graph, origin, database }),
   );
 
   await t.test('logout revokes access to workflow lists', async () => {

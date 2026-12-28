@@ -13,6 +13,8 @@ export const createRunDTO = z.strictObject({
 
 export const forecastDTO = z.strictObject({ input_upload_id: resourceId });
 
+export const runHistoryDTO = z.strictObject({ workflow_id: resourceId, cursor: resourceId.optional() });
+
 export const cancelRunDTO = z.strictObject({}).optional();
 
 export const eventRevisionDTO = z
